@@ -1890,6 +1890,46 @@ impl<T> HeapRanges<T> {
     }
 }
 
+/// (klbf aaa0df07, v18-heap) `KLBF_HEAP_SWEEP_SPACED=1` (off by default): the sweep of idle
+/// host copies a texture pass runs when the card has no room (`shadow::let_go_idle`,
+/// `resource::let_go_idle`) runs at most once in [`HEAP_SWEEP_GAP_MS`]. Without it every pass on
+/// a full card sweeps: some ten sweeps a second, each walking every title texture under the
+/// textures table's lock (held 560 ms of every second in a log at 4 fps, the title's threads
+/// waiting for it as long).
+pub(crate) fn heap_sweep_spaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::klbf_one("HEAP_SWEEP_SPACED"))
+}
+
+/// The least time between two sweeps of texture passes with `KLBF_HEAP_SWEEP_SPACED=1` (the
+/// housekeeping's own sweep, once a second, is not counted).
+const HEAP_SWEEP_GAP_MS: u64 = 500;
+
+/// Whether a sweep may run at `now` (ms), at most one in `gap` ms: `next` holds when the next one
+/// may; one thread wins a race for it.
+fn sweep_due(next: &AtomicU64, now: u64, gap: u64) -> bool {
+    let at = next.load(Ordering::Relaxed);
+    now >= at && next.compare_exchange(at, now + gap, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+#[cfg(test)]
+mod heap_sweep_tests {
+    use super::{AtomicU64, sweep_due};
+
+    /// (`KLBF_HEAP_SWEEP_SPACED`) The first pass sweeps, the next ones only once the gap has passed.
+    #[test]
+    fn sweeps_once_in_a_gap() {
+        let next = AtomicU64::new(0);
+        assert!(sweep_due(&next, 0, 500));
+        assert!(!sweep_due(&next, 1, 500));
+        assert!(!sweep_due(&next, 499, 500));
+        assert!(sweep_due(&next, 500, 500));
+        assert!(!sweep_due(&next, 900, 500));
+        assert!(sweep_due(&next, 5_000, 500));
+        assert_eq!(next.into_inner(), 5_500);
+    }
+}
+
 #[cfg(test)]
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges, kept_if_same};
@@ -4359,7 +4399,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
-        if !room {
+        // (klbf aaa0df07, `KLBF_HEAP_SWEEP_SPACED=1`) Not at every pass: see `heap_sweep_spaced`.
+        static SWEEP_NEXT: AtomicU64 = AtomicU64::new(0);
+        if !room && (!heap_sweep_spaced() || sweep_due(&SWEEP_NEXT, crate::host::now_ms(), HEAP_SWEEP_GAP_MS)) {
             // fxceless#1269: give idle textures and host copies one immediate
             // chance to leave before refusing new texture slots.
             crate::shadow::let_go_idle();

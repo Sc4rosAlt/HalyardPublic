@@ -84,3 +84,7 @@ game-folder.txt
 
 # Halyard: the paths of this PC, asked at first launch (scripts/paths.ps1)
 /halyard-chemins.json
+
+# Public copy: the built victory.exe is shipped; a player's work folder (cache, logs) never is.
+!/bin/victory.exe
+/work/

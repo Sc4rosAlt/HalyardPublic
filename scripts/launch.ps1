@@ -20,17 +20,18 @@ function Show-Header {
     Write-Host ''
     Write-Host '  HALYARD - lanceur' -ForegroundColor Cyan
     Write-Host '  ------------------'
-    Write-Host '  1  Jouer                   (Series S + FSR 4 + generation d''images AMD : le plus fluide a l''ecran)'
-    Write-Host '  2  Jouer sans generation   (Series S + FSR 4 : vraies images seulement, commandes plus directes)'
-    Write-Host '  3  Jouer, mode Series X    (plus lent : ~7 images/s)'
-    Write-Host '  4  Jouer avec ray tracing  (lumiere du jeu lui-meme, beaucoup plus lent)'
-    Write-Host '  5  Preparer les shaders    (une fois apres chaque mise a jour : quelques minutes)'
-    Write-Host '  6  Quitter'
-    Write-Host '  7  Plus rapide             (comme 1 sans l''anti-scintillement : ~1 image/s de plus, visages multicolores possibles)'
-    Write-Host '  8  Retour arriere          (comme 1, fils du jeu places comme sur la console : l''option 7 du 28/11)'
-    Write-Host '  9  Sans correctif des bras (comme 1, l''ancienne texture gardee : bras multicolores possibles)'
-    Write-Host ' 10  Qualite basse           (comme 1, detail au loin, petits objets, ombres et rendu baisses : a juger en ville)'
-    Write-Host ' 11  Preparer les effets     (apres une 1re partie : evite l''ecran noir "compiling shaders", ~20 min)'
+    Write-Host '  JOUER' -ForegroundColor Green
+    Write-Host '  1  Jouer                    (Series S + FSR 4 + generation d''images AMD : le plus fluide a l''ecran)'
+    Write-Host '  2  Jouer sans generation    (vraies images seulement : commandes plus directes)'
+    Write-Host '  3  Jouer en qualite basse   (detail au loin, petits objets et ombres baisses : plus fluide en ville)'
+    Write-Host '  4  Jouer en mode Series X   (image plus fine, beaucoup plus lent)'
+    Write-Host '  5  Jouer sans nettoyage     (essai contre le plantage "read 0xc" : dis si ca plante encore)'
+    Write-Host ''
+    Write-Host '  PREPARER' -ForegroundColor Green
+    Write-Host '  6  Preparer les shaders     (une fois apres chaque mise a jour : quelques minutes)'
+    Write-Host '  7  Preparer les effets      (apres une 1re partie : evite l''ecran noir "compiling shaders", ~20 min)'
+    Write-Host ''
+    Write-Host '  0  Quitter'
     Write-Host ''
 }
 
@@ -135,16 +136,15 @@ while ($true) {
     switch ($choice) {
         '1' { Start-Game 'series-s' -FrameGen }
         '2' { Start-Game 'series-s' }
-        '3' { Start-Game 'series-x' }
-        '4' { Start-Game 'series-x' -RayTracing }
-        '5' { Start-Prebuild }
-        '6' { return }
-        '7' { Start-Game 'series-s' -FrameGen -More @{ KLBF_PRELUDE_UPLOADS = '0'; KLBF_SHOW_NEW_LATER = '0'; KLBF_TABLED_REREAD = '0' } }
-        '8' { Start-Game 'series-s' -FrameGen -More @{ VICTORY_AFFINITY = 'console' } }
-        '9' { Start-Game 'series-s' -FrameGen -More @{ VICTORY_KEEP_SHOWN = '1' } }
         # (29/11) Le preset Low performance de klbf (10440179, f0071d8b ; idee : VIctory-Hydra Max-FPS, +38,8 % la-bas).
-        '10' { Start-Game 'series-s' -FrameGen -More @{ KLBF_LOD_SCALE = '0.3'; KLBF_SMALL_CULL = '3'; KLBF_VEHICLE_LOD_BIAS = '1'; KLBF_SHADOW_MAX = '1024'; KLBF_S_RENDER_SCALE = '0.5' } }
-        '11' { Start-Warm }
+        # klbf issue 261 (30/11) : SMALL_CULL + VEHICLE_LOD_BIAS = le plus gros gain en ville (12-15 -> 17-18 i/s).
+        '3' { Start-Game 'series-s' -FrameGen -More @{ KLBF_LOD_SCALE = '0.3'; KLBF_SMALL_CULL = '3'; KLBF_VEHICLE_LOD_BIAS = '1'; KLBF_SHADOW_MAX = '1024'; KLBF_S_RENDER_SCALE = '0.5' } }
+        '4' { Start-Game 'series-x' }
+        # (30/11) Contre le plantage title+0x4e9b54a : klbf issue 261, 30 min sans plantage avec, 12 min avant.
+        '5' { Start-Game 'series-s' -FrameGen -More @{ VICTORY_POOL_DISCARD = '0' } }
+        '6' { Start-Prebuild }
+        '7' { Start-Warm }
+        '0' { return }
         default { continue }
     }
     Write-Host ''

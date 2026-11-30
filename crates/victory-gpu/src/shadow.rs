@@ -1699,7 +1699,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<Tagged>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1763,7 +1763,7 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
@@ -1796,20 +1796,33 @@ fn wide(jobs: Vec<Job>) {
     // `done` under its lock and wakes the waiter.
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    // (klbf 444fc7b1, `KLBF_WIDE_FIRST`) The jobs tagged with their call; those of the thread
+    // that prepares submissions go first, and that thread then runs its own only.
+    let urgent = PREPARES.with(std::cell::Cell::get);
+    let own = wide_first();
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    let mut foreign = 0u64;
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
-            let done = done.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                    done.1.notify_all();
-                }
-            }));
+        let jobs: Vec<Job> = jobs
+            .into_iter()
+            .map(|job| {
+                let left = left.clone();
+                let done = done.clone();
+                Box::new(move || {
+                    job();
+                    if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        done.1.notify_all();
+                    }
+                }) as Job
+            })
+            .collect();
+        workers.there.fetch_add(jobs.len(), Ordering::AcqRel);
+        if urgent && own {
+            FIRST_STATS[3].fetch_add(jobs.len() as u64, Ordering::Relaxed);
         }
+        put_jobs(&mut workers.jobs.lock().unwrap_or_else(|e| e.into_inner()), call, jobs, urgent && own);
     }
     // (Coder W, `VICTORY_CARD_LISTS`; foxhound 8c1fa5d) One helper per job beyond this thread's
     // first; a helper busy meanwhile looks at the queue before it sleeps, and this thread takes
@@ -1820,11 +1833,17 @@ fn wide(jobs: Vec<Job>) {
         workers.more.notify_all();
     }
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = take_job(&mut workers.jobs.lock().unwrap_or_else(|e| e.into_inner()), call, own);
         match job {
-            Some(job) => {
+            Some((of, job)) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                if of == call {
+                    job()
+                } else {
+                    let running = std::time::Instant::now();
+                    job();
+                    foreign += running.elapsed().as_micros() as u64;
+                }
             }
             None => break,
         }
@@ -1836,6 +1855,99 @@ fn wide(jobs: Vec<Job>) {
             finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
         }
     }
+    if urgent {
+        first_line(began.elapsed().as_micros() as u64, foreign);
+    }
+}
+
+/// A job and the [`wide`] call it belongs to.
+type Tagged = (u64, Job);
+
+/// Numbers the [`wide`] calls.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread is preparing a submission ([`preparing_here`]).
+    static PREPARES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the calling thread counts as the one that prepares submissions: what it
+/// spreads over the kept threads ([`wide`]) is the card's next work.
+pub(crate) struct PreparingHere(bool);
+
+pub(crate) fn preparing_here() -> PreparingHere {
+    PreparingHere(PREPARES.with(|p| p.replace(true)))
+}
+
+impl Drop for PreparingHere {
+    fn drop(&mut self) {
+        PREPARES.with(|p| p.set(self.0));
+    }
+}
+
+/// `KLBF_WIDE_FIRST=1` (off): the jobs the thread that prepares submissions spreads (its
+/// refreshes, its snapshots) go ahead of those of other threads in the kept threads' queue, and
+/// while it waits for them it runs its own jobs only. The copy-back's compares and merges share
+/// those threads (`n/4` of the logical processors, 3 on 12): without it a submission's
+/// snapshots wait behind a landing's compares, the preparing thread runs those compares itself,
+/// and the card has nothing to do meanwhile (#273, #263: 13-67 ms of compares a frame beside
+/// 16-98 ms of snapshots, the card idle 25-88 ms a frame behind the preparing).
+fn wide_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::one("KLBF_WIDE_FIRST", "VICTORY_WIDE_FIRST"))
+}
+
+/// Puts the jobs of [`wide`] call `call` in the queue: behind the others', or with `first`
+/// ahead of them, in their order.
+fn put_jobs(queue: &mut std::collections::VecDeque<Tagged>, call: u64, jobs: Vec<Job>, first: bool) {
+    if first {
+        for job in jobs.into_iter().rev() {
+            queue.push_front((call, job));
+        }
+    } else {
+        queue.extend(jobs.into_iter().map(|job| (call, job)));
+    }
+}
+
+/// The next job for the caller of [`wide`] call `call`: with `own` one of its own jobs only,
+/// else the oldest of all.
+fn take_job(queue: &mut std::collections::VecDeque<Tagged>, call: u64, own: bool) -> Option<Tagged> {
+    if !own {
+        return queue.pop_front();
+    }
+    let at = queue.iter().position(|(of, _)| *of == call)?;
+    queue.remove(at)
+}
+
+/// For the thread that prepares submissions, since the last line: its [`wide`] calls, the
+/// microseconds it stood in them, those of them it ran other threads' jobs, its jobs put first.
+static FIRST_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Counts a [`wide`] call of the thread that prepares submissions, and every five seconds says
+/// per frame what that thread stood in them: the line that measures `KLBF_WIDE_FIRST`.
+fn first_line(stood_us: u64, foreign_us: u64) {
+    FIRST_STATS[0].fetch_add(1, Ordering::Relaxed);
+    FIRST_STATS[1].fetch_add(stood_us, Ordering::Relaxed);
+    FIRST_STATS[2].fetch_add(foreign_us, Ordering::Relaxed);
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, from) = *last.get_or_insert((std::time::Instant::now(), crate::frame::current()));
+    if at.elapsed().as_secs() < 5 {
+        return;
+    }
+    let frames = crate::frame::current().saturating_sub(from).max(1) as f64;
+    *last = Some((std::time::Instant::now(), crate::frame::current()));
+    let [calls, stood, foreign, first] = [0, 1, 2, 3].map(|i| FIRST_STATS[i].swap(0, Ordering::Relaxed) as f64);
+    tracing::info!(
+        "work the preparing thread spread over the kept threads, per frame (KLBF_WIDE_FIRST={}): {:.1} calls, it stood \
+         {:.2} ms in them, {:.2} ms of it running other threads' jobs (the copy-back's compares and merges); {:.0} of its \
+         jobs put ahead of the others'",
+        u8::from(wide_first()),
+        calls / frames,
+        stood / 1e3 / frames,
+        foreign / 1e3 / frames,
+        first / frames,
+    );
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2105,9 +2217,35 @@ mod differing_tests {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, put_jobs, take_job, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// (`KLBF_WIDE_FIRST`) The preparing thread's jobs go ahead of those already queued, in
+    /// their order, and a caller that runs its own only never takes another call's job.
+    #[test]
+    fn the_preparing_threads_jobs_go_first_and_it_takes_only_its_own() {
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let job = |n: u32| {
+            let ran = ran.clone();
+            Box::new(move || ran.lock().unwrap().push(n)) as Job
+        };
+        let mut queue = std::collections::VecDeque::new();
+        // A landing's compares first, then a submission's snapshots put first.
+        put_jobs(&mut queue, 1, vec![job(10), job(11)], false);
+        put_jobs(&mut queue, 2, vec![job(20), job(21), job(22)], true);
+        assert_eq!(queue.iter().map(|(of, _)| *of).collect::<Vec<_>>(), [2, 2, 2, 1, 1]);
+        // The landing's thread, running its own only, skips the snapshots.
+        let (of, own) = take_job(&mut queue, 1, true).unwrap();
+        assert_eq!(of, 1);
+        own();
+        // The kept threads (and any caller without the switch) take the oldest in line.
+        while let Some((_, next)) = take_job(&mut queue, 0, false) {
+            next();
+        }
+        assert_eq!(*ran.lock().unwrap(), [10, 20, 21, 22, 11]);
+        assert!(take_job(&mut queue, 2, true).is_none());
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -3702,6 +3840,15 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // (`KLBF_WC_HOST_SKIP=1`) Write-combining memory the title does not read: left on our side.
+        if crate::wcskip::host_skip_on()
+            && self.card.is_none()
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && crate::wcskip::host_eligible(self.len, (address as usize, (address + len) as usize))
+        {
+            crate::wcskip::host_skipped();
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3761,6 +3908,9 @@ impl Shadow {
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        if taken != 0 && crate::wcskip::host_eligible(self.len, range) {
+            crate::wcskip::host_snapshotted(taken as u64);
+        }
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));

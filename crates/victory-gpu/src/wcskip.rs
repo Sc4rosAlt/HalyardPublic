@@ -76,6 +76,58 @@ pub(crate) fn skip_back(buffer_len: u64, declared: (usize, usize), bytes: u64) -
     wc
 }
 
+/// `KLBF_WC_HOST_SKIP=1` (off by default): what [`skip_back`] does for copies in the card's
+/// memory, for copies in the PC's: a range shaders write that lies whole in write-combining
+/// memory of a buffer big enough is not declared at all, so no snapshot is taken before the
+/// card runs, nothing is compared after, nothing goes back to title memory, and no later
+/// refresh waits for it. Only for copies known write-watched: an unwatched one is copied whole
+/// from title memory at every refresh, which would wipe what the shaders wrote there.
+/// ponytail: a title write to the same page as shader writes still brings the page's old bytes
+/// in at the next refresh (as on the card side); A/B before turning it on.
+pub(crate) fn host_skip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(["KLBF_WC_HOST_SKIP", "VICTORY_WC_HOST_SKIP"]).is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("write-combining ranges shaders write in copies in the PC's memory are not snapshotted, compared nor copied back (KLBF_WC_HOST_SKIP=1)");
+        }
+        on
+    })
+}
+
+/// Per frame line: bytes snapshotted in write-combining ranges ([`host_skip_on`] would leave
+/// them out), and declarations left out with it on.
+static HOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether `declared` (title addresses) of a copy of a `buffer_len`-byte title buffer lies
+/// whole in write-combining memory and the buffer is big enough, as [`skip_back`] asks.
+pub(crate) fn host_eligible(buffer_len: u64, declared: (usize, usize)) -> bool {
+    skip_wc_back() && big_enough(buffer_len) && in_wc(&WC.lock().unwrap_or_else(|e| e.into_inner()), declared)
+}
+
+/// `bytes` were snapshotted in an eligible range ([`host_eligible`]).
+pub(crate) fn host_snapshotted(bytes: u64) {
+    HOST[0].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// [`host_skip_on`]: a declaration was left out.
+pub(crate) fn host_skipped() {
+    HOST[1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// For the frame-rate line.
+pub(crate) fn host_line(frames: f64) {
+    let [mb, left] = [0, 1].map(|i| HOST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if mb + left > 0.0 {
+        tracing::info!(
+            "write-combining ranges shaders write in copies in the PC's memory, per frame: {:.1} MB snapshotted \
+             (KLBF_WC_HOST_SKIP=1 leaves them out), {left:.0} declarations left out (now {})",
+            mb / (1 << 20) as f64,
+            if host_skip_on() { "on" } else { "off" }
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

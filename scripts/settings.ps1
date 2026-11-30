@@ -109,6 +109,10 @@ function Set-HalyardSettings {
         # attendaient derriere (compteur VICTORY_REMAP_METER). Par morceaux de 64 pages au lieu de 1 024 : banc 3 + 3,
         # 17,0 -> 17,7 i/s, temps sous 15 i/s 46 % -> 38 % (38 / 39 / 38 contre 38 / 48 / 52).
         VICTORY_POOL_DISCARD_PIECE = '64'
+        # Halyard (30/11, 20 h) : l'attente des envois avant un remappage de pages (VIctory-NVIDIA PR 631, piste pour le
+        # plantage title+0x4e9b54a) coute des images. Banc 3 + 3 en alternance : avec 17,5 i/s, 10 % sous 7,6, 40 % du
+        # temps sous 15 ; sans 18,4 i/s, 10 % sous 10,3, 35 % (mieux 3 fois sur 3). Choix de l'utilisateur : sans.
+        VICTORY_LAND_BEFORE_REMAP = '0'
     }
     if ($Hooks) { $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1' }
     # Les 48 programmes que le compilateur AMD ne passe pas (klbf Lab 39/63, docs/klbf/skip-amd.txt de beta-2) :

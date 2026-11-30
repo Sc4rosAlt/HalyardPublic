@@ -7503,6 +7503,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let mut idle = idle_parts::Idle::begin(self.card_clock());
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // (`KLBF_WIDE_FIRST`) What this thread spreads from here on is the card's next work.
+        let _preparing = crate::shadow::preparing_here();
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -12602,6 +12604,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         walk::line(frames);
         crate::shadow::back_line(frames);
+        crate::wcskip::host_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {

@@ -84,10 +84,10 @@ pendant la cinématique d'ouverture (relancer suffit).
    Les réponses sont gardées dans `halyard-chemins.json`. Supprime ce fichier pour les redonner.
 4. **Pare-feu :** Halyard refuse de démarrer tant que `victory.exe` peut accéder au réseau. Le lanceur propose de le
    bloquer pour toi : Windows te demande alors les droits administrateur (règle « XSRT-BLOCK », entrante et sortante).
-5. **Option 5, une fois** : préparation des shaders (quelques minutes, processeur seulement).
+5. **Option 6, une fois** : préparation des shaders (quelques minutes, processeur seulement).
 6. **Option 1 : jouer.** La fenêtre met 30 s à 1 min à apparaître. Au premier écran, appuie sur Entrée (ou A).
    La toute première partie reste longtemps sur un écran noir « compiling shaders » (10 à 30 min) : c'est normal.
-7. **Après cette première partie, option 11 une fois** : elle prépare d'avance tous les effets rencontrés, pour que
+7. **Après cette première partie, option 7 une fois** : elle prépare d'avance tous les effets rencontrés, pour que
    les parties suivantes démarrent vite.
 
 > [!TIP]
@@ -101,14 +101,12 @@ pendant la cinématique d'ouverture (relancer suffit).
 |---|---|
 | **1** | Jouer : profil Series S, FSR 4 et génération d'images AMD (le plus fluide à l'écran) |
 | 2 | Pareil sans génération d'images (vraies images seulement, commandes plus directes) |
-| 3 | Profil Series X (plus lent, sans DLL AMD) |
-| 4 | Series X avec le ray tracing du jeu (beaucoup plus lent) |
-| 5 | Préparer les shaders (une fois, puis après chaque mise à jour) |
-| 7 | Plus rapide : sans l'anti-scintillement (~1 image/s de plus, visages multicolores possibles) |
-| 8 | Fils du jeu placés comme sur la console (retour arrière) |
-| 9 | Sans le correctif des bras multicolores (retour arrière) |
-| 10 | Qualité basse : moins de détail au loin, ombres et résolution interne baissées |
-| 11 | Préparer les effets : après une première partie, compile d'avance tous les effets que le jeu a utilisés (~20 min la première fois, reprend là où il s'est arrêté) |
+| 3 | Qualité basse : moins de détail au loin, petits objets et ombres baissés, résolution interne baissée (plus fluide en ville) |
+| 4 | Profil Series X (image plus fine, beaucoup plus lent, sans DLL AMD) |
+| 5 | Sans le nettoyage de la mémoire : essai contre un plantage connu après quelques minutes |
+| 6 | Préparer les shaders (une fois, puis après chaque mise à jour) |
+| 7 | Préparer les effets : après une première partie, compile d'avance tous les effets que le jeu a utilisés (~20 min la première fois, reprend là où il s'est arrêté) |
+| 0 | Quitter |
 
 Chaque partie écrit son journal dans `work\boot\` (`play_<date>_stderr.log`). Les réglages de chaque option sont
 dans [`scripts/settings.ps1`](scripts/settings.ps1), commentés avec ce qui a été mesuré.
@@ -119,9 +117,9 @@ dans [`scripts/settings.ps1`](scripts/settings.ps1), commentés avec ce qui a é
 |---|---|
 | `error: unexpected argument '...' found` | Ancienne version du lanceur avec un chemin qui contient un espace : prends la dernière version. |
 | « victory.exe n'est PAS bloqué dans le pare-feu » | Accepte le blocage proposé, ou lance `scripts\firewall_block.ps1 <chemin de victory.exe>` dans un PowerShell administrateur. |
-| Image noire en Series S | Les DLL AMD manquent dans `ffx\` (étape 2), ou prends l'option 3. |
-| Écran noir, « compiling shaders » dans le titre | Normal au premier lancement : la carte prépare les effets (10 à 30 min). Ne ferme pas, le nombre du titre avance. Après cette partie, l'option 11 prépare tout d'avance. |
-| Très lent au début d'une partie | Normal après une mise à jour : le pilote prépare les effets. Les options 5 et 11 aident. |
+| Image noire en Series S | Les DLL AMD manquent dans `ffx\` (étape 2), ou prends l'option 4. |
+| Écran noir, « compiling shaders » dans le titre | Normal au premier lancement : la carte prépare les effets (10 à 30 min). Ne ferme pas, le nombre du titre avance. Après cette partie, l'option 7 prépare tout d'avance. |
+| Très lent au début d'une partie | Normal après une mise à jour : le pilote prépare les effets. Les options 6 et 7 aident. |
 | Le jeu se ferme quand on réduit la fenêtre | Comportement de la console (mise en pause) : laisse la fenêtre ouverte. |
 | Windows SmartScreen bloque `victory.exe` | L'exe n'est pas signé. Vérifie son empreinte (`bin\SHA256.txt`), ou compile-le toi-même. |
 | Plantage pendant la cinématique d'ouverture | Rare (~1 partie sur 6), connu : relance. |
