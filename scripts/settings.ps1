@@ -113,6 +113,11 @@ function Set-HalyardSettings {
         # plantage title+0x4e9b54a) coute des images. Banc 3 + 3 en alternance : avec 17,5 i/s, 10 % sous 7,6, 40 % du
         # temps sous 15 ; sans 18,4 i/s, 10 % sous 10,3, 35 % (mieux 3 fois sur 3). Choix de l'utilisateur : sans.
         VICTORY_LAND_BEFORE_REMAP = '0'
+        # Halyard (30/11, 22 h, serie U, 3 parties chacun en alternance) : le profil RX 9000 de klbf v26.11.22
+        # (KLBF_WIDE_FIRST + KLBF_WC_HOST_SKIP) avec KLBF_HEAP_SWEEP_SPACED : 16,9 -> 18,0 i/s de moyenne, temps sous
+        # 15 i/s 42 % -> 32 % (mieux 3 fois sur 3). Le profil seul : 17,2 / 38 %. Le pack de shaders de klbf
+        # (HOIST_LOADS, BASE_REUSE, BVH_PAGE_REUSE, FAULT_NOTE_ONCE) : carte perdue 1 fois sur 3 et 13 i/s : ecarte.
+        KLBF_WIDE_FIRST = '1'; KLBF_WC_HOST_SKIP = '1'; KLBF_HEAP_SWEEP_SPACED = '1'
     }
     if ($Hooks) { $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1' }
     # Les 48 programmes que le compilateur AMD ne passe pas (klbf Lab 39/63, docs/klbf/skip-amd.txt de beta-2) :
