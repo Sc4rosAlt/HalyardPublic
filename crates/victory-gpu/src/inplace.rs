@@ -167,6 +167,84 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// `VICTORY_LAND_IN_PLACE=1` (off by default): title buffers and windows over memory the GPU
+/// writes and the title's CPU reads back (cached GPU-writable memory, the console's 0x2004 and
+/// 0x22004) are placed over the title's own private memory, opened as a host heap, instead of
+/// being copies: what shaders write reaches title memory over the bus, and nothing is landed for
+/// it. (Halyard 02/12, hand port of SandBar-developer/VIctory-SandBar 116689d0f, GPL-3.0: ~6 ms
+/// a frame of landing behind each present there.) Placing all private memory (`VICTORY_INPLACE`)
+/// was slower: the card reads in-place memory over the bus, so only this class is placed.
+/// Flights still declare those writes (`Shadow::gpu_writes`), so a later CPU step waits for them;
+/// the landing has nothing to do (copies in place return at once).
+pub(crate) fn land_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_LAND_IN_PLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// [`land_level`]'s counters since the last line: buffers and windows placed and their bytes,
+/// asks over that memory turned down (view memory, refused, over the cap), declared bytes left
+/// to the card.
+static LAND: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Title memory `[start, start + len)` in place for [`land_level`], if it is cached GPU-writable
+/// private memory and can be opened; `None` leaves the caller to go on as before.
+pub(crate) fn place_landing(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if land_level() == 0 || !crate::wcskip::cached_gpu_writable(start as usize, (start + len.max(1)) as usize) {
+        return None;
+    }
+    let count = |which: usize, n: u64| LAND[which].fetch_add(n, Ordering::Relaxed);
+    if cover(start as usize, len as usize) != Cover::None {
+        count(4, 1);
+        return None;
+    }
+    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+        count(6, 1);
+        return None;
+    }
+    let host = crate::host::host()?;
+    match place_part(&host.device, start, len) {
+        Ok(placed) => {
+            let at = if window { 0 } else { 2 };
+            STATS[at].fetch_add(1, Ordering::Relaxed);
+            STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            count(at, 1);
+            count(at + 1, len);
+            Some(placed)
+        }
+        Err(e) => {
+            count(5, 1);
+            if let Some(e) = e
+                && LAND[7].fetch_add(1, Ordering::Relaxed) < 8
+            {
+                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "VICTORY_LAND_IN_PLACE: not opened in place, a copy instead");
+            }
+            None
+        }
+    }
+}
+
+/// For the landing's line, while [`land_level`] is on.
+pub(crate) fn land_log(frames: f64) {
+    if land_level() == 0 || frames <= 0.0 {
+        return;
+    }
+    let s: Vec<f64> = LAND[..7].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "title memory the GPU writes and the CPU reads back, in place (VICTORY_LAND_IN_PLACE), per frame: {:.1} windows {:.2} MB,          {:.1} buffers {:.2} MB placed; turned down {:.1} view memory, {:.1} not opened, {:.1} over VICTORY_INPLACE_MB;          in place now: {} windows {} MB, {} buffers {} MB",
+        s[0],
+        s[1] / (1 << 20) as f64,
+        s[2],
+        s[3] / (1 << 20) as f64,
+        s[4],
+        s[5],
+        s[6],
+        STATS[0].load(Ordering::Relaxed),
+        STATS[1].load(Ordering::Relaxed) >> 20,
+        STATS[2].load(Ordering::Relaxed),
+        STATS[3].load(Ordering::Relaxed) >> 20,
+    );
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };

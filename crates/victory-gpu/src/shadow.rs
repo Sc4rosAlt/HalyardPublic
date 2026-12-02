@@ -3876,6 +3876,16 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // (`VICTORY_LAND_IN_PLACE`) Declared all the same, so that with flights in the air a
+            // CPU step of a later submission that reads these bytes waits for the flight instead
+            // of reading ahead of the card's writes; nothing is snapshotted or landed for it.
+            if crate::inplace::land_level() > 0 {
+                let len = len.min(self.left(address));
+                if len != 0 {
+                    self.written.store(true, Ordering::Relaxed);
+                    list.defer_gpu_write(self, address as usize, len as usize);
+                }
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -6534,6 +6544,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // (`VICTORY_LAND_IN_PLACE`) Memory the GPU writes and the title's CPU reads back: in
+        // place, big or not, so that what shaders write needs no landing.
+        if let Some(placed) = crate::inplace::place_landing(key.0, len, false) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -7021,7 +7037,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    // (Memory the GPU writes and the CPU reads back first, `VICTORY_LAND_IN_PLACE`.)
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| crate::inplace::place_landing(start, len, true))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

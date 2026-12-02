@@ -48,10 +48,24 @@ fn big_enough(len: u64) -> bool {
 
 /// The title reserved `[at, at + len)` with console protection `protect`.
 pub fn title_memory_reserved(at: usize, len: usize, protect: u32) {
+    // (Halyard, `VICTORY_LAND_IN_PLACE`) Cached memory the GPU writes (the console's 0x2004 and
+    // 0x22004: graphics read-write, not write-combining), which the title's CPU reads back.
+    if at != 0 && len != 0 && protect & !0x20000 == 0x2004 {
+        CACHED_GW.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+    }
     if protect & 0x400 == 0 || at == 0 || len == 0 || !skip_wc_back() {
         return;
     }
     WC.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+}
+
+/// (Halyard) Reservations of cached GPU-writable memory ([`title_memory_reserved`]).
+static CACHED_GW: std::sync::Mutex<BTreeMap<usize, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// (Halyard, `VICTORY_LAND_IN_PLACE`) Whether `[from, to)` lies whole in one reservation of
+/// cached GPU-writable memory.
+pub(crate) fn cached_gpu_writable(from: usize, to: usize) -> bool {
+    in_wc(&CACHED_GW.lock().unwrap_or_else(|e| e.into_inner()), (from, to))
 }
 
 fn in_wc(map: &BTreeMap<usize, usize>, (from, to): (usize, usize)) -> bool {
