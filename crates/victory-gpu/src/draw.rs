@@ -8183,5 +8183,5 @@ fn activate_rays_skipped(name: &str) -> bool {
     if every <= 1 || !name.contains("CS_ScreenProbes_ActivateRays") {
         return false;
     }
-    SEEN.fetch_add(1, Ordering::Relaxed) % every != 0
+    !SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(every)
 }
