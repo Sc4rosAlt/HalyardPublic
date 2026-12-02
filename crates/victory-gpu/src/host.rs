@@ -4238,6 +4238,39 @@ mod relay_tests {
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
     }
+
+    /// (`KLBF_SETTLE_UNLOCKED`) A settle without the lock waits for what is in the line when it is
+    /// called, and what the landing under way took, no more: things put in the line after it do
+    /// not hold it, and it is met once those before it have landed.
+    #[test]
+    fn a_settle_without_the_lock_waits_for_what_was_there_only() {
+        let mut line = super::Line {
+            line: vec![super::Late::Signal(0, 1), super::Late::Signal(0, 2)],
+            written: Vec::new(),
+            narrow: Vec::new(),
+            lists: 0,
+            target: 0,
+            settling: true,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+            landed_items: 5,
+            taking: 3,
+        };
+        let mark = super::settle_mark(&line);
+        assert_eq!(mark, 10);
+        // A submission after the call: in the line, not waited for.
+        line.line.push(super::Late::Signal(0, 3));
+        // The landing under way ends (as `relay_land` counts it): 8 of 10.
+        line.landed_items += std::mem::take(&mut line.taking);
+        assert!(line.landed_items < mark);
+        // The relay takes the two that were there and lands them: met, the third still in the line.
+        line.taking = line.line.drain(..2).count() as u64;
+        line.landed_items += std::mem::take(&mut line.taking);
+        assert!(line.landed_items >= mark);
+        assert_eq!(line.line.len(), 1);
+    }
 }
 
 /// The most host lists in the air before the flights are settled
@@ -4337,6 +4370,10 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`relay`]: things of the line landed so far, and how many the
+    /// landing under way took ([`settle_unlocked`]).
+    landed_items: u64,
+    taking: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -4354,6 +4391,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    landed_items: 0,
+    taking: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -5031,6 +5070,11 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    if relay() && settle_unlocked() {
+        let mark = settle_mark(&line());
+        relay_wait(why, |line| line.landed_items >= mark);
+        return;
+    }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
 }
@@ -5080,6 +5124,24 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     } else {
         settle_now(WHY_SYNC);
     }
+}
+
+/// `KLBF_SETTLE_UNLOCKED=1` (also `VICTORY_SETTLE_UNLOCKED=1`; off by default), with [`relay`]:
+/// a [`settle_now`] waits until what was in the line when it was called has landed, without
+/// the submission lock, so the submitting thread goes on meanwhile. Under the lock it waited
+/// for the line to empty, and for the submissions of other threads that held the lock first;
+/// the title cannot count on those being done anyway, as nothing orders them before the
+/// present or fence wait that settles. (From trustno1-coder/VIctory-NVIDIA 3a943dad, by
+/// 101Leafy.)
+fn settle_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::one("KLBF_SETTLE_UNLOCKED", "VICTORY_SETTLE_UNLOCKED"))
+}
+
+/// ([`settle_unlocked`]) The count of landed things of the line at which everything in it now
+/// (in the line, or taken by the landing under way) has landed.
+fn settle_mark(line: &Line) -> u64 {
+    line.landed_items + line.taking + line.line.len() as u64
 }
 
 /// [`settle_now`] at a present, and for a fence the title blocks on.
@@ -5300,6 +5362,7 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.taking = n as u64;
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -6946,9 +7009,12 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landed_items,
+                taking,
                 ..
             } = &mut *line;
             kept.extend(landed);
+            *landed_items += std::mem::take(taking);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.

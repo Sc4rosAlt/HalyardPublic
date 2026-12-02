@@ -72,6 +72,8 @@ mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(windows)]
+pub mod heap_hooks; // (trustno1-coder/VIctory-NVIDIA 28403581, derkoch1337) KLBF_HEAP_HOOKS
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
@@ -169,7 +171,7 @@ pub fn frame_phase() -> u32 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, pool_pages_reset, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     Remapping, title_memory_remapping, title_memory_remapping_in, remap_notes_take, title_memory_splitting, title_memory_unmapping, title_memory_written,
 };
 // (V2, `VICTORY_SOFT_VIEWS`) Views of the page-mapping copies kept in the runtime's books alone.

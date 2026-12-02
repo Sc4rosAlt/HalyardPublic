@@ -195,6 +195,31 @@ pub fn run(
         #[cfg(windows)]
         unsafe { victory_loader::watchdog::apply_asked(image.base(), size) };
     }
+    // Descriptor heap hooks (KLBF_HEAP_HOOKS=1, also VICTORY_HEAP_HOOKS; from trustno1-coder/VIctory-NVIDIA
+    // 28403581, derkoch1337): every store of the title's into its view heap goes through our view of its
+    // pages and notes its slots, so a round of the heaps' records reads those slots and no others
+    // (`victory-gpu`'s `heap_hooks`). All of them or none: a site whose bytes differ leaves the title as
+    // it is, and says which.
+    #[cfg(windows)]
+    if execute && victory_hle::heap_hooks::on() {
+        use victory_loader::heap_sites::{apply, sites};
+        let size = image.info().size_of_image as usize;
+        let sites = sites();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // cells and the call are statics of `victory-gpu`.
+        match unsafe { apply(image.base(), size, victory_hle::heap_hooks::cells_address(), victory_hle::heap_hooks::resolve_address(), &sites) } {
+            Ok((hooked, mirror)) => {
+                println!("heap hooks: {} places of the title's stores into its view heap hooked", hooked.len());
+                victory_hle::heap_hooks::hooked(image.base(), size, hooked.iter().map(|h| (h.span, h.stub, h.len)).collect(), mirror);
+                // The trace of the writers no hook took, beside the crash log.
+                victory_hle::heap_hooks::trace_to(crashes_log(std::env::var_os("KLBF_LOG_DIR"), &temp).with_file_name("heap-writers.tsv"));
+            }
+            Err(why) => {
+                println!("heap hooks: off for this executable: {why}");
+                victory_hle::heap_hooks::refused(&why);
+            }
+        }
+    }
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
         use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
@@ -253,6 +278,8 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    #[cfg(windows)]
+    victory_hle::heap_hooks::write_trace();
     Ok(())
 }
 

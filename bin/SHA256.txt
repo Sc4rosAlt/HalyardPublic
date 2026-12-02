@@ -1,1 +1,1 @@
-35c178703d7c6eb728e071090c9ea9f791b6b5b8c2bc70446e19afd49120dcdd  victory.exe  (Halyard 2026.12.01, 981d8eec)
+c4a49b544e58bdc43f04880bf07322bfa06d1a35f618ce6ffcfcbc2704f7c1e6  victory.exe  (Halyard 2026.12.02, dacd853b3)

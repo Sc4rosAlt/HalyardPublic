@@ -303,6 +303,15 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        // (`KLBF_WAIT_SPIN`, trustno1-coder/VIctory-NVIDIA a115e71c, 1mosce) Awake a little while
+        // for the helpers' last calls, if that is asked for: no helper can begin another now,
+        // so `running` only falls; the wait below is the one that counts.
+        let most = crate::shadow::wait_spin();
+        if most > 0 && state.running > 0 {
+            drop(state);
+            crate::shadow::spin_for(most, || self.state.try_lock().is_ok_and(|state| state.running == 0));
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -633,6 +642,10 @@ unsafe fn piece_at(
         let merge = |take| {
             // SAFETY: the caller's; title memory, by an address that shows
             // it (`beside`) or the title's own.
+            // (Halyard 02/12) The title's own lately written slots of the hooked heap, by their
+            // title address: the card's bytes count as held there, and do not land.
+            // SAFETY: the caller's: `n` bytes of the fetched piece and of what the copy held.
+            unsafe { crate::heap_hooks::spare_held(title + from, now.add(from), held.add(from), n) };
             let done = unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take, wins) };
             crate::safecopy::spared(path, title + from, done.spared);
             done

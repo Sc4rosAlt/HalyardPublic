@@ -4689,6 +4689,8 @@ mod pool_discard {
                     if reset.is_null() && COUNTS[FAILED].fetch_add(1, Relaxed) == 0 {
                         tracing::warn!(error = %std::io::Error::last_os_error(), "VICTORY_POOL_DISCARD: MEM_RESET refused (taken out of the working set only)");
                     }
+                    // (Halyard, crash probe) Every view of these pages, noted reset.
+                    victory_gpu::pool_pages_reset(at as usize, len);
                     // SAFETY: as above; on pages not locked this only takes
                     // them out of the working set.
                     unsafe { VirtualUnlock(at, len) };

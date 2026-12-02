@@ -118,6 +118,12 @@ function Set-HalyardSettings {
         # 15 i/s 42 % -> 32 % (mieux 3 fois sur 3). Le profil seul : 17,2 / 38 %. Le pack de shaders de klbf
         # (HOIST_LOADS, BASE_REUSE, BVH_PAGE_REUSE, FAULT_NOTE_ONCE) : carte perdue 1 fois sur 3 et 13 i/s : ecarte.
         KLBF_WIDE_FIRST = '1'; KLBF_WC_HOST_SKIP = '1'; KLBF_HEAP_SWEEP_SPACED = '1'
+        # Halyard (01/12, series Z + Z2, 9 paires) KLBF_HEAP_HOOKS (trustno1-coder/VIctory-NVIDIA via klbf db1bab18) :
+        # 17,0 -> 18,8 i/s, devant 8 fois sur 9 ; les ecritures du jeu dans sa table de descripteurs disent leurs cases.
+        KLBF_HEAP_HOOKS = '1'
+        # Halyard (02/12, serie AC, 4 paires) fenetres plus fines (VIctory-SandBar 9de6e35f, deja dans notre code) :
+        # 18,4 -> 19,6 i/s, mediane 19,5 -> 23,1, mieux 3 fois sur 4.
+        VICTORY_WINDOW_KB = '256'; VICTORY_WINDOW_TAILS = '1'
     }
     if ($Hooks) { $set.VICTORY_GPU_ONLY = '1'; $set.VICTORY_KNOWN_WRITES = '1' }
     # Les 48 programmes que le compilateur AMD ne passe pas (klbf Lab 39/63, docs/klbf/skip-amd.txt de beta-2) :

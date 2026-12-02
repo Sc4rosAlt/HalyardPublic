@@ -1595,6 +1595,35 @@ pub(crate) fn nothing_put(block: usize) -> bool {
     count.load(Relaxed) < crate::titlewrite::MOST && count.fetch_add(1, Relaxed) < crate::titlewrite::MOST
 }
 
+/// (`KLBF_HEAP_HOOKS`, `crate::heap_hooks`) The 64 KiB block of title
+/// memory at `at` was written through our own view of its page, with no
+/// fault. It is told as written at every address the title shows the page
+/// at, as [`put_beside`] tells it: the guard stays, the block is no longer
+/// known by its bit, and the next asking takes it.
+pub(crate) fn written_beside(at: usize) {
+    let page = at / BLOCK * BLOCK;
+    let mut views = crate::inplace::pages_of(page);
+    if views.is_empty() {
+        views.push(page);
+    }
+    for &view in &views {
+        BESIDE.set(view / BLOCK);
+    }
+    for view in views {
+        PUBLISHED.clear(view / BLOCK);
+    }
+}
+
+/// (`KLBF_HEAP_HOOKS`) The blocks of `[first, last)` that are neither
+/// guarded nor known to be unmapped (memory that is to stay guarded, and was
+/// opened by a change of mapping or by a write of ours).
+pub(crate) fn unguarded(first: usize, last: usize) -> Vec<usize> {
+    let g = guards();
+    (first..last)
+        .filter(|&block| !g.protected.contains(block) && !g.absent.contains(block))
+        .collect()
+}
+
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
     let mut g = guards();
@@ -1744,6 +1773,8 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
+    // (Blocks written through our view by the heap hooks are told first.)
+    crate::heap_hooks::tell_watch();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
@@ -2611,6 +2642,14 @@ impl Landed {
     }
 
     /// Whether `page` was noted in a frame from `since` on, up to `now`.
+    /// (Halyard, crash probe) Frames since `page` was last noted, if ever.
+    fn ago(&self, page: usize, now: u64) -> Option<u64> {
+        // SAFETY: null, or a piece, which is never freed.
+        let piece = unsafe { self.0.get(page / Landed::PAGES)?.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
+        let stamp = piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed);
+        (stamp != 0).then(|| u64::from(Landed::stamp(now).wrapping_sub(stamp) & 0x7fff_ffff))
+    }
+
     fn since(&self, page: usize, since: u64, now: u64) -> bool {
         let Some(place) = self.0.get(page / Landed::PAGES) else {
             return false;
@@ -2625,6 +2664,69 @@ impl Landed {
 }
 
 static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+/// (Halyard, crash probe) Pages of title memory remapped, and pages reset by the pool discard
+/// (at every address that shows them), by frame: what [`crash_probe`] says of the stop at
+/// title+0x4e9b54a.
+static REMAPPED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+static RESET: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+/// (Halyard, crash probe) The pool discard reset `[at, at + len)` of its lasting view: every view
+/// of those pages is noted ([`RESET`]).
+pub fn pool_pages_reset(at: usize, len: usize) {
+    let frame = crate::frame::current();
+    for block in (at / BLOCK)..(at + len).div_ceil(BLOCK) {
+        let mut views = crate::inplace::pages_of(block * BLOCK);
+        views.push(block * BLOCK);
+        for view in views {
+            let view = view & !(BLOCK - 1);
+            (view / 4096..(view + BLOCK) / 4096).for_each(|page| RESET.note(page, frame));
+        }
+    }
+}
+
+/// (Halyard, crash probe) The title's frame allocator walks its list of 24-byte nodes
+/// `{next, object, value}` and reads `object+0xc` at title+0x4e9b54a (`mov eax, [rcx+0Ch]`, the
+/// node in r15); the stop there read an object of 0, -1 or 1.0f. Once per process, at the first
+/// such fault, the node's bytes and what last changed its page: a landing of ours, a remap, a
+/// reset of the pool discard (frames ago).
+fn crash_probe(rip: usize, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (base, end) = crate::loadmeter::title_range();
+    if base == 0 || rip != base + 0x4e9b54a || rip >= end || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let node = context.R15 as usize;
+    let now = crate::frame::current();
+    let page = node / 4096;
+    let ago = |l: &Landed| l.ago(page, now).map_or("never".to_owned(), |f| format!("{f} frames ago"));
+    // SAFETY: the node was just read by the title (its `next` and `object`).
+    let bytes: [u64; 3] = unsafe { [0usize, 8, 16].map(|o| ((node + o) as *const u64).read_volatile()) };
+    let views = crate::inplace::pages_of(node & !(BLOCK - 1));
+    let others: Vec<String> = views
+        .iter()
+        .map(|&v| {
+            let p = (v + (node & (BLOCK - 1))) / 4096;
+            let of = |l: &Landed| l.ago(p, now).map_or("never".to_owned(), |f| f.to_string());
+            format!("{v:#x} (landed {}, remapped {}, reset {})", of(&LANDED), of(&REMAPPED), of(&RESET))
+        })
+        .collect();
+    let (heap, heap_len) = crate::heap_hooks::hooked_heap();
+    tracing::error!(
+        node = format_args!("{node:#x}"),
+        next = format_args!("{:#x}", bytes[0]),
+        object = format_args!("{:#x}", bytes[1]),
+        value = format_args!("{:#x}", bytes[2]),
+        rdi = format_args!("{:#x}", context.Rdi),
+        landed = ago(&LANDED),
+        remapped = ago(&REMAPPED),
+        reset = ago(&RESET),
+        in_hooked_heap = heap_len != 0 && (heap..heap + heap_len).contains(&node),
+        other_views = %others.join("; "),
+        frame = now,
+        "CRASH PROBE: the title's frame allocator read a node whose object is gone (title+0x4e9b54a)"
+    );
+}
 
 /// A page's number, spread.
 #[derive(Default)]
@@ -2773,6 +2875,8 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    // (Blocks written through our view by the heap hooks are told first.)
+    crate::heap_hooks::tell_watch();
     /// (`VICTORY_GUARDS_FAST` line) The call, timed, by thread.
     struct Timed(std::time::Instant);
     impl Drop for Timed {
@@ -4084,6 +4188,11 @@ pub(crate) mod fine {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // (Halyard, crash probe) Which pages were remapped, by frame.
+    {
+        let frame = crate::frame::current();
+        (at / 4096..at.saturating_add(len.max(1)).div_ceil(4096)).for_each(|page| REMAPPED.note(page, frame));
+    }
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
@@ -4570,6 +4679,11 @@ pub(crate) fn install() {
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
+        // (Halyard) The stop at title+0x4e9b54a: what changed the node's page.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS && r.NumberParameters >= 2 && r.ExceptionInformation[0] == READ {
+            // SAFETY: the context the system passes.
+            crash_probe(r.ExceptionAddress as usize, unsafe { &*context });
+        }
         let fail = move |exit: usize| {
             // SAFETY: the context the system passes, to go on from.
             unsafe { (*context).Rip = exit as u64 };
@@ -4593,6 +4707,12 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // (`KLBF_HEAP_HOOKS`) The hooked view heap is written through its hooks
+        // only; a write that faults on its guard is one they miss, and is traced
+        // (`crate::heap_hooks`; its STRICT switch stops the process there).
+        if PROTECTED.any(block, block + 1) {
+            crate::heap_hooks::guard_fault(at, r.ExceptionAddress as usize, context);
+        }
         // (coder G, VICTORY_PAGE_KINDS) A title write on a GPU-only page: F24 says there is none.
         crate::pagekinds::write_fault(at, r.ExceptionAddress as usize);
         // (Coder H, F23 writer probes) A page the meter made read-only for a

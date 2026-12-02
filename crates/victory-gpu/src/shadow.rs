@@ -1711,6 +1711,12 @@ struct Workers {
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    spin_for(most, there);
+}
+
+/// Waits awake until `there` says so, `most` microseconds at most (0: not at
+/// all).
+pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
     if most == 0 {
         return;
     }
@@ -1720,6 +1726,35 @@ fn spin(there: impl Fn() -> bool) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// `KLBF_WAIT_SPIN=<microseconds>` (also `VICTORY_WAIT_SPIN`; 0, the default: not at all, at
+/// most 2000): how long the thread that spread work over helpers ([`wide`], `crate::land`'s
+/// pools) waits awake for the last of it before it sleeps. (From trustno1-coder/VIctory-NVIDIA
+/// a115e71c, by 1mosce.)
+///
+/// Why: that thread is the one a frame waits for (the submitting thread). It does its own
+/// share, and then sleeps until a helper is done with its last piece, which is microseconds
+/// away more often than not; woken, it is not running for 50 us and more. `VICTORY_WIDE_SPIN`
+/// keeps the helpers awake too, after every job, on cores the title's threads want; this is
+/// the one waiting thread, for a bounded time, and only while helpers are at work.
+pub(crate) fn wait_spin() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = wait_spin_micros(crate::switch::var("KLBF_WAIT_SPIN", "VICTORY_WAIT_SPIN").as_deref());
+        if most > 0 {
+            tracing::info!(
+                micros = most,
+                "the thread that spreads work over helpers waits awake for the last of it (KLBF_WAIT_SPIN)"
+            );
+        }
+        most
+    })
+}
+
+/// [`wait_spin`]'s microseconds from the setting's value: a number, at most 2000; else 0.
+fn wait_spin_micros(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(2000)
 }
 
 /// How many threads are kept for [`wide`].
@@ -1848,6 +1883,8 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    // (`KLBF_WAIT_SPIN`) Awake a little while for the helpers' last jobs.
+    spin_for(wait_spin(), || left.load(Ordering::Acquire) == 0);
     spin(|| left.load(Ordering::Acquire) == 0);
     if left.load(Ordering::Acquire) > 0 {
         let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2725,6 +2762,9 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
 }
 
 fn put_changed_noted(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // (Halyard 02/12) Not over the title's own lately written slots of the hooked heap.
+    let spared = crate::heap_hooks::spare(at, title, merged);
+    let merged = spared.as_deref().unwrap_or(merged);
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -6368,6 +6408,41 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// `VICTORY_STREAM_BOUND=1` (off by default): a root shader resource view (a
+/// mesh program's vertex stream, read through a view with no length) is taken
+/// as reaching up to the next texture in use, not to the end of its 4 MiB
+/// cell. The title streams a model's vertices in beside its textures.
+/// (Halyard, 02/12) After SandBar-developer/VIctory-SandBar e41420457
+/// (GPL-3.0): on an RTX 3080 half of 8,107 stream addresses lay 85 KB or less
+/// below the next texture, all of them within 692 MB against 2.8 GB of
+/// windows. Pays only with a grid finer than the cell (`VICTORY_WINDOW_KB`).
+fn stream_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which gives no
+/// length: with [`stream_bound`], up to the next texture in use when one
+/// starts before the end of its cell (64 KiB at least); else as an ask
+/// without a length.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    if stream_bound()
+        && let Some(len) = stream_len(address, |a, limit| crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64))
+    {
+        return find(address, len);
+    }
+    find(address, 1)
+}
+
+/// The length [`find_stream`] takes at `address`: to the next texture
+/// `next(address, limit)` finds below the end of the cell, 64 KiB at least
+/// (not past that end); `None` with none there.
+fn stream_len(address: u64, next: impl Fn(u64, u64) -> Option<u64>) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW)?;
+    let next = next(address, limit)?;
+    Some((next - address).max(64 << 10).min(limit - address))
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -7533,5 +7608,57 @@ pub(crate) mod refreshing {
         if ahead {
             LEFT.notify_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_spin_tests {
+    use super::{spin_for, wait_spin_micros};
+
+    /// (`KLBF_WAIT_SPIN`) Off unless a number is given, and never more than 2 ms awake; the wait
+    /// ends as soon as what it waits for is there, and at its bound when it never is.
+    #[test]
+    fn the_awake_wait_is_off_by_default_bounded_and_ends_when_done() {
+        assert_eq!(wait_spin_micros(None), 0);
+        assert_eq!(wait_spin_micros(Some("")), 0);
+        assert_eq!(wait_spin_micros(Some("abc")), 0);
+        assert_eq!(wait_spin_micros(Some(" 500 ")), 500);
+        assert_eq!(wait_spin_micros(Some("100000")), 2000);
+        let calls = std::cell::Cell::new(0u32);
+        spin_for(0, || {
+            calls.set(calls.get() + 1);
+            false
+        });
+        assert_eq!(calls.get(), 0, "0: no awake wait at all");
+        spin_for(2000, || {
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert_eq!(calls.get(), 1, "done at once: one look");
+        let began = std::time::Instant::now();
+        spin_for(300, || false);
+        assert!(began.elapsed() >= std::time::Duration::from_micros(300));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// A stream reaches to the next texture, 64 KiB at least and never past
+    /// its cell; with no texture there, it is an ask without a length.
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW;
+        let next = |n: Option<u64>| move |a: u64, l: u64| {
+            assert_eq!((a, l), (at, limit));
+            n
+        };
+        assert_eq!(stream_len(at, next(Some(at + 0x2_0000))), Some(0x2_0000));
+        assert_eq!(stream_len(at, next(Some(at + 0x100))), Some(64 << 10), "64 KiB at least");
+        assert_eq!(stream_len(at, next(None)), None);
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, |_, l| Some(l - 0x800)), Some(0x1000), "not past the cell");
     }
 }
