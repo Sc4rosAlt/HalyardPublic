@@ -1016,6 +1016,10 @@ mod tests {
     fn a_copy_on_pages_is_mapped_and_gives_its_pages_back() {
         let _card = crate::pool::tests::CARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
+        if crate::host::high_performance_adapter().is_none() {
+            eprintln!("no hardware card (a software one rounds and filters otherwise); skipped");
+            return;
+        }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 1024,

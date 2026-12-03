@@ -2945,14 +2945,24 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
+    // (lobomfz/VIctory-xmem ba02ef7, GPL-3.0) A remap brings thousands of
+    // blocks at once, and walked under one hold of the lock it froze every
+    // thread that faulted meanwhile (one hold of 167 ms measured there).
+    // Taken 256 at a time, a fault waits for a part, not the whole: the sets
+    // change no block's protection, and a block is only touched by the thread
+    // mapping it, so the parts may be taken apart.
+    const PER_HOLD: usize = 256;
+    for part in came.chunks(PER_HOLD) {
+        let mut g = guards_timed();
+        for &(block, view) in part {
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
+        }
+    }
     let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
-    for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
-        }
-    }
     // The range's blocks that are neither clean nor known to be holes. A
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.

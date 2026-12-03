@@ -12478,7 +12478,46 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: 2, or `VICTORY_SWAP_BUFFERS` (2 to 4).
+/// ReVIctory ea1c570 (zeex64) runs 3, with tearing ([`tearing`]); off here
+/// until a bench says.
+fn buffers() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SWAP_BUFFERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u32).clamp(2, 4)
+    })
+}
+
+/// `VICTORY_TEARING=1` (off): without frame generation, the window's swap
+/// chain is made to tear (`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, where the
+/// system offers it) and a frame is shown when it is ready, not at the
+/// screen's next refresh. After ReVIctory ea1c570 (GPL-3.0).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TEARING").is_some_and(|v| v == "1")
+            && !crate::framegen::on()
+            && factory.cast::<IDXGIFactory5>().ok().is_some_and(|f5| {
+                let mut supported = windows::core::BOOL::from(false);
+                // SAFETY: a BOOL of its size.
+                unsafe {
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&raw mut supported).cast(),
+                        size_of::<windows::core::BOOL>() as u32,
+                    )
+                }
+                .is_ok()
+                    && supported.as_bool()
+            })
+    })
+}
+
+/// [`tearing`] as it was decided, for presents and resizes.
+fn tearing_known() -> bool {
+    TEARING.load(Ordering::Relaxed)
+}
+static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -13008,7 +13047,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers(), width, height, format, if tearing_known() { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) })
             };
             match resized {
                 Ok(()) => {
@@ -13261,6 +13300,12 @@ impl Host {
             }
             let _ = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| {
                 let flags = if p.framegen { 0 } else { flags };
+                if tearing_known() {
+                    let torn = p.swap_chain.Present(0, DXGI_PRESENT(flags) | DXGI_PRESENT_ALLOW_TEARING);
+                    if torn != DXGI_ERROR_INVALID_CALL {
+                        return torn;
+                    }
+                }
                 p.swap_chain.Present(0, DXGI_PRESENT(flags))
             });
             if p.framegen {
@@ -13305,8 +13350,9 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if tearing(&factory) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
                 ..Default::default()
             };
             // (KLBF Lab) AMD's frame generation swap chain in place of the window's, when asked
@@ -13317,6 +13363,7 @@ impl Host {
                 None
             };
             let framegen = made.is_some();
+            TEARING.store(!framegen && desc.Flags != 0, Ordering::Relaxed);
             let swap_chain = match made {
                 Some(chain) => chain,
                 None => factory
@@ -13330,7 +13377,7 @@ impl Host {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers = buffers(), tearing = tearing_known(), "presenting to a window");
             crate::klbf_bench::start(hwnd, self.adapter.clone(), [width, height], framegen); // KLBF Lab Bench, the caption
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {

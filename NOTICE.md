@@ -16,6 +16,8 @@ Halyard is a variant of VIctory, under the same license, GPL-3.0-or-later.
 | [VIctory-6700XT](https://github.com/kyokyotosh/VIctory-6700XT) (GPL-3.0) | kyokyotosh | Placed-texture table read under a shared lock, reused readback buffers (f3c48099) |
 | [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (GPL-3.0) | trustno1-coder and contributors | `VICTORY_RAYMISS_LEFT_OUT` (PR 428), `is_miss`, `VICTORY_KEEP_SHOWN=checked` (PR 280), chunked upload and shared buffers (95509b9, rewritten); through klbf-lab: `KLBF_HEAP_HOOKS` (28403581, derkoch1337), `KLBF_SETTLE_UNLOCKED` (3a943dad, 101Leafy), `KLBF_WAIT_SPIN` (a115e71c, 1mosce) |
 | [VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar) (GPL-3.0) | SandBar-developer | Hand ports: `VICTORY_STREAM_BOUND` (e41420457), `VICTORY_LAND_IN_PLACE` level 1 (116689d0f); the finer-window settings it measured (`VICTORY_WINDOW_KB=256`, `VICTORY_WINDOW_TAILS`) |
+| [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (GPL-3.0) | lobomfz and contributors | Guard remaps taken in parts of 256 (ba02ef7); the texture queue kept by due frame (00e353f, rewritten) |
+| [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) (GPL-3.0) | zeex64 (ReTerryDavis) | Swap chain buffer count and tearing switches, `VICTORY_SWAP_BUFFERS`, `VICTORY_TEARING` (after ea1c570) |
 | [Neptune_VI](https://github.com/zm0kiemedia/Neptune_VI) | zm0kiemedia | Ideas: pages already in place not remapped (`VICTORY_REMAP_SAME`), card time measurement |
 | gta6-victory-pc | nyalone | Placed-view shape leak, AMD compiler fixes, early depth |
 | VIctory-7900XTX, VIctory-Belobug-AMD (repositories since removed) | avatarmanz, Belobug | First AMD measurements and fixes, protection against the AMD compiler crash |

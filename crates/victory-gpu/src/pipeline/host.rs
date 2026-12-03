@@ -1382,6 +1382,10 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
+        if crate::host::high_performance_adapter().is_none() {
+            eprintln!("no hardware card (a software one rounds and filters otherwise); skipped");
+            return;
+        }
         if !host.depth_bounds() {
             eprintln!("no host depth bounds support; skipped");
             return;
