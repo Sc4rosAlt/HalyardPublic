@@ -1479,6 +1479,9 @@ pub(crate) fn host() -> Option<&'static Host> {
 
 /// Whether the host device is a software one (WARP, as on GitHub's runners,
 /// which have no card): tests whose results depend on a real card skip there.
+/// Microsoft's adapters (vendor 0x1414: the Basic Render Driver, which does
+/// not always carry the SOFTWARE flag, as `create_preferred_device` knows)
+/// are never a real card.
 #[cfg(test)]
 pub(crate) fn software_card() -> bool {
     let Some(host) = host() else { return true };
@@ -1487,7 +1490,7 @@ pub(crate) fn software_card() -> bool {
         !CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && d.VendorId != 0x1414)
     }
 }
 
