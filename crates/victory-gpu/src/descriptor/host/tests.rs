@@ -2318,6 +2318,10 @@ fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
 fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
     use std::sync::atomic::Ordering;
     let Some(host) = host() else { return };
+    if crate::host::software_card() {
+        eprintln!("software card (no real one): its constant views differ; skipped");
+        return;
+    }
     let Some(heap) = HostHeap::new(false, 64) else { return };
     let Some((buf, _)) = host.shared_buffer(4096) else { return };
     // SAFETY: live D3D12 buffer.

@@ -2014,7 +2014,7 @@ impl Bars {
         picture: (u32, u32, u32, u32),
     ) {
         self.presents = self.presents.wrapping_add(1);
-        if self.presents % BAR_EVERY != 0 {
+        if !self.presents.is_multiple_of(BAR_EVERY) {
             return;
         }
         self.turn = (self.turn + 1) % BAR_SLOTS;

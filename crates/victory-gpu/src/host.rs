@@ -1477,6 +1477,20 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Whether the host device is a software one (WARP, as on GitHub's runners,
+/// which have no card): tests whose results depend on a real card skip there.
+#[cfg(test)]
+pub(crate) fn software_card() -> bool {
+    let Some(host) = host() else { return true };
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        !CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before anything is made: GPU upload heaps on a Windows version that does
     // not offer them need the runtime's experimental feature asked for first

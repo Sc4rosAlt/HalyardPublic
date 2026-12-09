@@ -8662,7 +8662,7 @@ pub(crate) mod tests {
     fn boot_welcome_decodes_embedded_logo_and_renders() {
         let (w, h, rgba) = crate::achieve::decode_png_rgba(BOOT_LOGO_PNG)
             .expect("embedded boot-logo.png should decode cleanly");
-        assert_eq!((w, h), (1358, 777));
+        assert_eq!((w, h), (1400, 460)); // Halyard's boot logo
         assert_eq!(rgba.len(), (w * h * 4) as usize);
 
         let ctx = egui::Context::default();

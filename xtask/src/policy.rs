@@ -117,8 +117,18 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "crates/victory-gpu/assets/boot-logo.png",
-        "Starting screen ReVIctory welcome logo, not from the game (owner's decision, 2026-12-06)",
+        "Starting screen welcome logo (Halyard's since 2026-12-09), not from the game (owner's decision, 2026-12-06)",
     ),
+    (
+        "halyard/halyard.ico",
+        "Halyard launcher icon, drawn for Halyard, not from the game (2026-12-09)",
+    ),
+    // Only in Halyard's public copy (scripts/export-public.ps1):
+    (
+        "bin/victory.exe",
+        "victory.exe built from this very source by scripts/export-public.ps1 (hash in bin/SHA256.txt), not from the game",
+    ),
+    ("VERSION", "the public copy's version line, written by scripts/export-public.ps1"),
 ];
 
 /// Signatures of formats that must never be committed.
