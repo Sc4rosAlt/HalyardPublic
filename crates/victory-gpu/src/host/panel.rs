@@ -1,199 +1,260 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
-//! text on a black box in the upper left corner of what is shown, so that a
-//! screenshot carries them, with what it costs itself on the submitting
-//! thread. Made again twice a second from the counters of
-//! the frame-rate line, memory and textures; a frame itself only copies the
-//! box out of a buffer in the card's memory. Copied onto the swap chain's
-//! buffer, behind the title's picture: saved frames and the frame recorder
-//! see the title's own.
+//! The presenter's overlay ([`crate::overlay`]): the run's numbers taken a
+//! few times a second from the counters of the frame-rate line, memory,
+//! textures, translators and pipelines ([`Panel::frame`], after a present),
+//! and the HUD and menu built with egui and drawn onto the swap chain's
+//! buffer before the next present ([`Panel::draw`]). With neither shown a
+//! frame looks at two flags and records nothing. With only the HUD shown,
+//! egui runs when the numbers change (four times a second); its meshes are
+//! drawn again on the frames between.
 
-#[cfg(windows)]
-#[allow(unused_imports)]
-use crate::drawmeter::CountBarriers as _;
+use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use egui::epaint::ClippedPrimitive;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
+use crate::overlay::paint::Painter;
+use crate::overlay::ui::{self, Action, MenuState, Stats, Translators};
+use crate::overlay::{self as overlay, input};
 
-/// How often the numbers change.
-const EVERY: Duration = Duration::from_millis(500);
+/// How often the numbers are taken.
+const EVERY: Duration = Duration::from_millis(250);
 
-/// A character's dots, and with the space beside and below it.
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
-/// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 9;
-const RIM: u32 = 3;
+/// The version and build the F3 HUD names (`build.rs`): the product's version
+/// (`apps/victory`) and the commits since its last tag with the commit
+/// (`68-g985d218a`, empty at the tag).
+pub(crate) const VERSION: &str = env!("VICTORY_VERSION");
+pub(crate) const BUILD: &str = env!("VICTORY_BUILD");
 
-/// The texts are put into one of these in turn: the card reads the others,
-/// at most half a second old.
-const UPLOADS: usize = 4;
-
-fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
-}
-
-/// Whether it is shown now.
-fn shown() -> &'static AtomicBool {
-    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
-    SHOWN.get_or_init(|| AtomicBool::new(asked()))
-}
-
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
+/// The F3 HUD's identity labels: the build and the console the title runs as,
+/// then the card and the CPU. A part that is unknown is left out, and a line
+/// with nothing left is empty. Short enough for the HUD's width (the build
+/// line is `v0.6.0 (68-g985d218a) · Series X`). Pure: the strings, not the
+/// HUD.
+pub(crate) fn identity_lines(version: &str, build: &str, console: &str, card: &str, cpu: &str) -> [String; 3] {
+    let mut title = if version.trim().is_empty() { "Halyard".to_owned() } else { format!("v{}", version.trim()) };
+    if !build.trim().is_empty() {
+        title.push_str(&format!(" ({})", build.trim()));
     }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
-}
-
-/// Seven rows of five dots, the leftmost the highest bit.
-#[rustfmt::skip]
-const fn glyph(c: u8) -> [u8; 7] {
-    match c {
-        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        b'6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        b'7' => [0b11111, 0b00001, 0b00010, 0b00010, 0b00100, 0b00100, 0b00100],
-        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
-        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        b'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
-        b'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
-        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
-        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        b'N' => [0b10001, 0b11001, 0b11001, 0b10101, 0b10011, 0b10011, 0b10001],
-        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        b'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        b'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
-        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
-        b' ' => [0; 7],
-        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    if !console.trim().is_empty() {
+        title.push_str(&format!(" · {}", console.trim()));
     }
-}
-
-/// The box's size in pixels, a dot being `scale` of them each way.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
-}
-
-/// Pixels to a dot for a picture that high: a 720-line screenshot of it
-/// shows one and a third.
-fn scale(height: u32) -> u32 {
-    (height / 540).max(1)
-}
-
-/// Whether a dot of the picture of `lines` is white.
-fn lit(lines: &[String], x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
+    let hardware = |label: &str, name: &str| {
+        let name = name.trim();
+        if name.is_empty() { String::new() } else { format!("{label}  {name}") }
     };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    [title, hardware("GPU", card), hardware("CPU", cpu)]
 }
 
-/// The bytes of a black and a white pixel of a swap chain's format.
-fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
-    Some(match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
-        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
-        // Halves of 0 and 1.
-        DXGI_FORMAT_R16G16B16A16_FLOAT => [
-            &[0, 0, 0, 0, 0, 0, 0, 0x3C],
-            &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
-        ],
-        _ => return None,
+/// Asks the title to shut down as its own window's close menu does: a
+/// `WM_SYSCOMMAND` with `SC_CLOSE` on our window, which `lifecycle` turns
+/// into the title's own shutdown — its saves and the pipeline cache — and
+/// ends the process with the run's exit code (the launcher starts the game
+/// again when that is [`victory_core::restart::AGAIN`]).
+fn close_title_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    let window = crate::overlay::input::window();
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: a message posted to our own window; no memory is passed.
+    unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
+}
+
+/// Private committed bytes of the current process.
+/// This process's `(working_set_bytes, private_commit_bytes)`.
+fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
+/// CPU brand name from CPUID (`0x80000002..=0x80000004`), trimmed.
+fn cpu_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut raw = [0u8; 48];
+            for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+                let r = std::arch::x86_64::__cpuid(leaf);
+                raw[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
+                raw[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
+                raw[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
+                raw[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
+            }
+            let s = String::from_utf8_lossy(&raw);
+            let clean = s
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .replace("8-Core Processor", "")
+                .replace("16-Core Processor", "")
+                .replace("12-Core Processor", "")
+                .replace("6-Core Processor", "")
+                .replace("Processor", "");
+            clean.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            "CPU".to_owned()
+        }
     })
 }
 
-/// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
-    let bytes = colours[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
-            }
-        }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
-        }
-    }
-    out
+/// Name and dedicated capacity of the adapter.
+fn gpu_info(host: &Host) -> (String, Option<u64>) {
+    static INFO: OnceLock<(String, Option<u64>)> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let Some(adapter) = host.adapter.as_ref() else {
+            return ("GPU".to_owned(), None);
+        };
+        // SAFETY: plain DXGI descriptor query.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            return ("GPU".to_owned(), None);
+        };
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
+        (if name.is_empty() { "GPU".to_owned() } else { name }, Some(desc.DedicatedVideoMemory as u64))
+    })
+    .clone()
 }
 
-/// The counters read for it. They grow, and go back to 0 with the frame-rate
-/// line (right behind a look of ours).
+/// System RAM: `(total_phys, avail_phys, used_commit, total_commit)` in bytes.
+fn system_memory() -> (u64, u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain sized query.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: as above.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return (0, 0, 0, 0);
+    }
+    (
+        m.ullTotalPhys,
+        m.ullAvailPhys,
+        m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+        m.ullTotalPageFile,
+    )
+}
+
+/// Per-logical-CPU utilization tracker via `NtQuerySystemInformation(8)`.
+#[derive(Default)]
+struct CpuMeter {
+    prev: Vec<(i64, i64)>,
+    /// The game process's busy time (kernel + user, 100 ns).
+    prev_proc: Option<i64>,
+    total_pct: f32,
+    /// The game process's share of the processor (percent).
+    proc_pct: f32,
+    cores_pct: Vec<f32>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SysProcPerfInfo {
+    idle: i64,
+    kernel: i64,
+    user: i64,
+    dpc: i64,
+    interrupt: i64,
+    interrupt_count: u32,
+    _pad: u32,
+}
+
+impl CpuMeter {
+    fn sample(&mut self) {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type NtQuery = unsafe extern "system" fn(u32, *mut u8, u32, *mut u32) -> i32;
+        static FN: OnceLock<Option<NtQuery>> = OnceLock::new();
+        // SAFETY: a function of ntdll by its name, of that signature.
+        let query = *FN.get_or_init(|| unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuery>(p))
+        });
+        let Some(query) = query else { return };
+        let n = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);
+        let mut buf = vec![SysProcPerfInfo::default(); n];
+        let mut ret = 0u32;
+        // SystemProcessorPerformanceInformation = 8.
+        // SAFETY: a buffer of the size given.
+        let status =
+            unsafe { query(8, buf.as_mut_ptr().cast(), (buf.len() * size_of::<SysProcPerfInfo>()) as u32, &mut ret) };
+        if status < 0 {
+            return;
+        }
+        let count = (ret as usize / size_of::<SysProcPerfInfo>()).min(buf.len());
+        if count == 0 {
+            return;
+        }
+        let now: Vec<(i64, i64)> = buf[..count].iter().map(|p| (p.idle, p.kernel + p.user)).collect();
+        let mut total_span = 0i64;
+        if self.prev.len() == count {
+            self.cores_pct.clear();
+            let mut sum = 0.0f32;
+            for (&before, &after) in self.prev.iter().zip(&now) {
+                let busy = busy_pct(before, after);
+                self.cores_pct.push(busy);
+                sum += busy;
+                total_span = total_span.saturating_add((after.1 - before.1).max(0));
+            }
+            self.total_pct = sum / count as f32;
+        }
+        self.prev = now;
+        // The game's own share of total processor capacity across all logical
+        // CPUs (`GetProcessTimes` kernel + user 100 ns ticks over `total_span`).
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        // SAFETY: four plain FILETIMEs, filled by the call.
+        let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+        // SAFETY: our own process and sized outputs.
+        let got = unsafe { GetProcessTimes(GetCurrentProcess(), &mut times[0], &mut times[1], &mut times[2], &mut times[3]) };
+        if got != 0 {
+            let ticks = |t: FILETIME| (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime);
+            let busy = ticks(times[2]) + ticks(times[3]);
+            if let Some(before_busy) = self.prev_proc
+                && total_span > 0
+            {
+                let delta = (busy - before_busy).clamp(0, total_span);
+                self.proc_pct = (delta as f32 * 100.0 / total_span as f32).clamp(0.0, 100.0);
+            }
+            self.prev_proc = Some(busy);
+        }
+    }
+}
+
+/// The counters read for it. They grow, or go back to 0 with the
+/// frame-rate line (right behind a look of ours).
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 7;
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
+        use super::{CARD_CLOCK_US, PREPARING};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let record_ns = crate::copystat::peek(crate::copystat::C::RecordNs);
+        #[cfg(not(feature = "diagnostics"))]
+        let record_ns = 0;
         Counters([
             super::worked(),
             get(&CARD_CLOCK_US[0]),
-            get(&CARD_CLOCK_US[1]),
-            get(&CARD_CLOCK_US[2]),
-            get(&PREPARING[3]),
-            get(&COPY_BACK[0]),
-            get(&COPY_BACK[1]),
-            get(&crate::shadow::CARD_STATS[0]),
+            get(&PREPARING[0]),
+            get(&PREPARING[2]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
             crate::draw::drawn(),
+            record_ns,
         ])
     }
 
@@ -208,264 +269,817 @@ impl Counters {
     }
 }
 
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = crate::copystat::process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
-    vec![
-        format!("FPS {:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}", 1e3 / ms.max(0.001)),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3),
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-    ]
+/// The share of frame times at or under which `q` of them are (0..1).
+fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
+    let mut times: Vec<f32> = history.iter().filter(|(t, _)| *t >= since).map(|h| h.1).collect();
+    if times.is_empty() {
+        return None;
+    }
+    times.sort_by(f32::total_cmp);
+    let at = ((times.len() as f64 * q) as usize).min(times.len() - 1);
+    Some(f64::from(times[at]))
 }
 
-/// The buffers of a box that size and format.
-struct Buffers {
-    format: DXGI_FORMAT,
-    scale: u32,
-    pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
-    card: ID3D12Resource,
-    /// The upload written last.
-    turn: usize,
-    /// It is not in the card's buffer yet.
-    fresh: bool,
+/// Tracks a background pipeline compilation burst for the top-center progress
+/// banner so it starts cleanly at `0 / N`, glides smoothly to `100%`, and fades
+/// out once compilation finishes. Fast pre-warmed cache loads (where pipelines
+/// stream out of the library / driver cache in milliseconds with zero fresh
+/// compiles) stay hidden so the banner only appears when shaders are actually
+/// compiling.
+struct CompileBannerState {
+    active: bool,
+    in_burst: bool,
+    batch_start_done: u64,
+    batch_start_fresh: u64,
+    last_done: u64,
+    last_done_at: Instant,
+    last_total: u64,
+    display_frac: f32,
+    finished_at: Option<Instant>,
+    last_sample: Instant,
+    snapshot: Option<ui::PipelineBanner>,
 }
 
-// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
-unsafe impl Send for Buffers {}
+impl CompileBannerState {
+    /// How long `waiting > 0` must stall without completing a cached load
+    /// before we treat the in-flight pipeline as a real driver compile and
+    /// surface the banner.
+    const STALL_TRIGGER: Duration = Duration::from_millis(200);
 
-impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
-        let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
+    fn new(now: Instant) -> Self {
+        Self {
+            active: false,
+            in_burst: false,
+            batch_start_done: 0,
+            batch_start_fresh: 0,
+            last_done: 0,
+            last_done_at: now,
+            last_total: 0,
+            display_frac: 0.0,
+            finished_at: None,
+            last_sample: now,
+            snapshot: None,
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
+    fn update(&mut self, now: Instant, began: Instant, enabled: bool) -> Option<ui::PipelineBanner> {
+        let (waiting, _total_queued, total_done) = crate::pipeline::compile_progress();
+        let fresh = crate::pipeline::fresh_compile_count();
+        self.update_with(now, began, enabled, waiting, total_done, fresh)
+    }
+
+    fn update_with(
+        &mut self,
+        now: Instant,
+        began: Instant,
+        enabled: bool,
+        waiting: u64,
+        total_done: u64,
+        fresh: u64,
+    ) -> Option<ui::PipelineBanner> {
+        let dt = now.saturating_duration_since(self.last_sample).as_secs_f32().clamp(0.0, 0.25);
+        self.last_sample = now;
+        if !enabled {
+            self.active = false;
+            self.in_burst = false;
+            self.finished_at = None;
+            self.snapshot = None;
+            return None;
+        }
+        if waiting > 0 {
+            if !self.in_burst {
+                self.in_burst = true;
+                self.batch_start_fresh = fresh;
+                self.last_done = total_done;
+                self.last_done_at = now;
+            } else if total_done != self.last_done {
+                self.last_done = total_done;
+                self.last_done_at = now;
+            }
+            if !self.active {
+                let fresh_in_burst = fresh.saturating_sub(self.batch_start_fresh);
+                let stalled = now.saturating_duration_since(self.last_done_at) >= Self::STALL_TRIGGER;
+                if fresh_in_burst == 0 && !stalled {
+                    self.snapshot = None;
+                    return None;
+                }
+                self.active = true;
+                // Exclude earlier fast cached loads from the displayed batch
+                // count so a single un-warmed shader after 2,500 cached loads
+                // shows `0 / 1` instead of `2500 / 2501`.
+                self.batch_start_done = total_done.saturating_sub(fresh_in_burst);
+                self.display_frac = 0.0;
+            }
+            self.finished_at = None;
+            let done = total_done.saturating_sub(self.batch_start_done);
+            let total = (done + waiting).max(1);
+            self.last_total = total;
+            let target = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let blend = 1.0 - (-dt * 12.0).exp();
+            self.display_frac += (target - self.display_frac) * blend;
+            let banner = ui::PipelineBanner {
+                done,
+                total,
+                remaining: waiting,
+                frac: self.display_frac.clamp(0.0, 1.0),
+                alpha: 1.0,
+                anim_t: now.saturating_duration_since(began).as_secs_f32(),
+            };
+            self.snapshot = Some(banner);
+            return self.snapshot;
+        }
+        self.in_burst = false;
+        if !self.active {
+            self.snapshot = None;
+            return None;
+        }
+        let finished_at = *self.finished_at.get_or_insert(now);
+        let since_done = now.saturating_duration_since(finished_at).as_secs_f32();
+        // Hold at 100% ("PIPELINES READY") for 0.45s, then fade out over 0.45s.
+        const HOLD_SECS: f32 = 0.45;
+        const FADE_SECS: f32 = 0.45;
+        if since_done >= HOLD_SECS + FADE_SECS {
+            self.active = false;
+            self.finished_at = None;
+            self.display_frac = 0.0;
+            self.snapshot = None;
+            return None;
+        }
+        let alpha = if since_done <= HOLD_SECS {
+            1.0
+        } else {
+            (1.0 - (since_done - HOLD_SECS) / FADE_SECS).clamp(0.0, 1.0)
+        };
+        let total = total_done.saturating_sub(self.batch_start_done).max(self.last_total).max(1);
+        self.display_frac = 1.0;
+        let banner = ui::PipelineBanner {
+            done: total,
+            total,
+            remaining: 0,
+            frac: 1.0,
+            alpha,
+            anim_t: now.saturating_duration_since(began).as_secs_f32(),
+        };
+        self.snapshot = Some(banner);
+        self.snapshot
     }
 }
 
 /// The panel of a presenter.
 pub(super) struct Panel {
+    log_hitches: bool,
+    previous_present: Option<(Instant, Counters)>,
+    began: Instant,
     since: Instant,
     frames: u32,
     last: Instant,
     worst: f64,
-    /// What this took since the last text.
-    cost: Duration,
     before: Counters,
-    lines: Vec<String>,
-    changed: bool,
-    buffers: Option<Buffers>,
+    history: VecDeque<(f32, f32)>,
+    cpu: CpuMeter,
+    last_size: (u32, u32),
+    stats: Stats,
+    /// The numbers changed since egui last ran.
+    fresh: bool,
+    /// Frames since the frame-rate line (its counters went back to 0 then).
+    line_frames: u32,
+    ctx: Option<egui::Context>,
+    painter: Option<Painter>,
     failed: bool,
+    /// The last frame's meshes, at that scale and for that size.
+    primitives: Vec<ClippedPrimitive>,
+    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, bool, bool, Option<u32>),
+    boot_logo_since: Option<Instant>,
+    speedo_seq: u64,
+    speedo_metric: bool,
+    modmenu_seq: u64,
+    menu: MenuState,
+    actions: Vec<Action>,
+    /// Frame generation's rates, from the presenter (`crate::framegen`).
+    generation: Option<ui::Generation>,
+    /// The frame recording's mark drawn (`crate::flashrec`).
+    mark: Option<String>,
+    /// Live top-center pipeline compilation progress banner state.
+    compile_banner: CompileBannerState,
+    /// The runtime's file reads at the last sample.
+    file_reads: Option<crate::overlay::feed::FileReads>,
+}
+
+/// What the frame recording's mark says now (diagnostics builds).
+fn rec_mark() -> Option<String> {
+    #[cfg(feature = "diagnostics")]
+    return crate::flashrec::mark();
+    #[cfg(not(feature = "diagnostics"))]
+    None
 }
 
 impl Panel {
-    pub(super) fn new() -> Panel {
-        let now = Instant::now();
-        Panel {
-            since: now,
-            frames: 0,
-            last: now,
-            worst: 0.0,
-            cost: Duration::ZERO,
-            before: Counters::default(),
-            lines: Vec::new(),
-            changed: false,
-            buffers: None,
-            failed: false,
+    /// Frame generation's rates now (`None` without its swap chain).
+    pub(super) fn set_generation(&mut self, generation: Option<ui::Generation>) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.stats.generation = generation;
+            self.fresh = true;
         }
     }
 
-    /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call. (Not shown it asks for the key's state and no more.)
-    pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
+    /// Whether anything of the overlay is to be drawn this frame (nothing
+    /// shown, the last meshes go).
+    pub(super) fn showing(&mut self) -> bool {
+        let banner_on = self
+            .compile_banner
+            .update(Instant::now(), self.began, overlay::pipeline_banner_enabled())
+            .is_some();
+        let shown = overlay::menu_open()
+            || overlay::picker::is_open()
+            || overlay::modmenu::is_open()
+            || overlay::hud_shown()
+            || overlay::speedo_shown()
+            || overlay::boot_logo_shown()
+            || banner_on
+            || overlay::achievement_shown()
+            || rec_mark().is_some();
+        if !shown {
+            self.primitives.clear();
+            self.boot_logo_since = None;
         }
-        if !shown().load(Ordering::Relaxed) {
+        shown
+    }
+
+    pub(super) fn new() -> Panel {
+        let now = Instant::now();
+        Panel {
+            began: now,
+            since: now,
+            frames: 0,
+            last: now,
+            log_hitches: crate::switch::on("VICTORY_PANEL_LOG"),
+            previous_present: None,
+            worst: 0.0,
+            before: Counters::default(),
+            history: VecDeque::new(),
+            cpu: CpuMeter::default(),
+            last_size: (0, 0),
+            stats: Stats::default(),
+            fresh: false,
+            line_frames: 0,
+            ctx: None,
+            painter: None,
+            failed: false,
+            primitives: Vec::new(),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false, false, false, None),
+            boot_logo_since: None,
+            speedo_seq: 0,
+            speedo_metric: false,
+            modmenu_seq: 0,
+            menu: MenuState::default(),
+            actions: Vec::new(),
+            generation: None,
+            mark: None,
+            compile_banner: CompileBannerState::new(now),
+            file_reads: None,
+        }
+    }
+
+    fn seconds(&self, at: Instant) -> f32 {
+        at.saturating_duration_since(self.began).as_secs_f32()
+    }
+
+    /// A frame was presented at `now`; `line`: the counters go back to 0 right
+    /// behind this call.
+    pub(super) fn frame(&mut self, line: bool, now: Instant) {
+        input::poll();
+        if self.log_hitches {
+            self.log_present(now);
+        }
+        self.line_frames += 1;
+        let line_frames = self.line_frames;
+        if line {
+            self.line_frames = 0;
+        }
+        if !overlay::hud_shown() && !overlay::menu_open() && rec_mark().is_none() {
             self.frames = 0;
             return;
         }
-        let now = Instant::now();
-        if self.frames == 0 && now - self.last > 2 * EVERY {
-            // (Shown from here on.)
+        let t = self.seconds(now);
+        if line && let Some((stats, late)) = crate::list::thin::peek() {
+            let frames = f64::from(line_frames.max(1));
+            let per = |v: u64| v as f64 / frames;
+            self.stats.translators = Some(Translators {
+                calls: per(stats[0]),
+                ms: per(stats[1]) / 1e3,
+                lists: per(stats[2]),
+                abandoned: per(stats[3]),
+                late_lists: per(late[0]),
+                late_ms: per(late[1]) / 1e3,
+                latest_ms: late[2] as f64 / 1e3,
+            });
+        }
+        let since_last = now.saturating_duration_since(self.last);
+        if self.frames == 0 && since_last > 2 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
-            self.frames = 0;
+            self.cpu.sample();
+        } else {
+            let ms = since_last.as_secs_f64() * 1e3;
+            self.history.push_back((t, ms as f32));
+            while self.history.front().is_some_and(|h| t - h.0 > ui::GRAPH_SECONDS + 1.0) {
+                self.history.pop_front();
+            }
+            self.worst = self.worst.max(ms);
+            self.last = now;
         }
         self.frames += 1;
-        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
-        self.last = now;
-        let elapsed = now - self.since;
+        let elapsed = now.saturating_duration_since(self.since);
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
             return;
         }
         let Some(host) = super::host() else { return };
-        let frames = f64::from(self.frames);
+        self.sample(host, now, elapsed);
+    }
+
+    fn log_present(&mut self, now: Instant) {
+        let frame = crate::frame::current();
+        if input::performance_mark() {
+            tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
+        }
+        let counters = Counters::now();
+        if let Some((before, previous)) = self.previous_present.replace((now, counters))
+            && now.saturating_duration_since(before) >= Duration::from_millis(150)
+        {
+            let delta = counters.since(previous, 1.0);
+            tracing::info!(
+                target: "victory_gpu::perf",
+                frame,
+                interval_ms = now.saturating_duration_since(before).as_secs_f64() * 1e3,
+                submit_work_ms = delta[0] / 1e3,
+                gpu_idle_ms = delta[1] / 1e3,
+                dropped_draws = delta[4] as u64,
+                "SLOW_PRESENT"
+            );
+        }
+    }
+
+    /// Takes the numbers: `elapsed` since the last time, over `self.frames`.
+    fn sample(&mut self, host: &Host, now: Instant, elapsed: Duration) {
+        self.cpu.sample();
+        let frames = f64::from(self.frames.max(1));
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
-        self.changed = true;
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let idle = (c[1] / 1e3).min(ms);
+        let card_ms = (ms - idle).max(0.0);
+        let t = self.seconds(now);
+        let p90 = quantile(&self.history, t - ui::GRAPH_SECONDS, 0.9).unwrap_or(ms);
+        let p99 = quantile(&self.history, t - ui::GRAPH_SECONDS, 0.99).unwrap_or(ms);
+
+        let [local, shared] = host.sample_video_memory();
+        let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
+        let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
+        let rt_bytes = all_tex.saturating_sub(filled_tex);
+        let pool_bytes = crate::pool::memory()[0] << 20;
+        let tex_bytes = filled_tex.max(pool_bytes) + crate::tiles::given_total();
+        let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
+        let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
+        let (ram_used, commit) = process_memory();
+        let (ram_total, ram_free, commit_used, commit_total) = system_memory();
+        let (gpu_name, dedicated) = gpu_info(host);
+        let (counts, paths) = crate::pipeline::library_counts();
+        let made = [counts[0], counts[1], counts[2]];
+        let (interval, title_interval) = crate::frame::intervals();
+        let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let file_io = crate::overlay::feed::file_reads().map(|r| {
+            let last = self.file_reads.replace(r).unwrap_or(r);
+            let seconds = elapsed.as_secs_f64().max(1e-3);
+            ui::FileIo {
+                active: r.busy_ns.saturating_sub(last.busy_ns) as f64 / 1e9 / seconds,
+                queued: r.queued,
+                mb_per_s: r.bytes.saturating_sub(last.bytes) as f64 / seconds / 1e6,
+            }
+        });
+
+        let s = &mut self.stats;
+        s.file_io = file_io;
+        s.fps = 1e3 / ms.max(0.001);
+        s.frame_ms = ms;
+        s.p90_ms = p90;
+        s.low1_fps = 1e3 / p99.max(0.001);
+        s.max_ms = self.worst;
+        s.card_ms = card_ms;
+        s.card_busy = (card_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
+        s.submit_ms = c[0] / 1e3;
+        s.copies_ms = c[2] / 1e3;
+        s.textures_ms = c[3] / 1e3;
+        s.dropped = c[4].round() as u64;
+        s.draws = c[5].round() as u64;
+        s.record_ms = cfg!(feature = "diagnostics").then_some(c[6] / 1e6);
+        s.size = self.last_size;
+        s.gpu_name = gpu_name;
+        s.cpu_name = cpu_name().to_owned();
+        s.cpu_pct = self.cpu.total_pct;
+        s.cpu_game_pct = self.cpu.proc_pct;
+        s.cores_pct.clone_from(&self.cpu.cores_pct);
+        s.vram_local = local.map(|v| (v.CurrentUsage, v.Budget));
+        s.vram_reserved = local.map(|v| v.CurrentReservation);
+        s.vram_dedicated = dedicated;
+        s.vram_shared = shared.map(|v| v.CurrentUsage);
+        s.vram_parts = [rt_bytes, tex_bytes, buf_bytes, bvh_bytes];
+        s.vram_other = local.map(|v| v.CurrentUsage.saturating_sub(known));
+        s.vram_others = local.and_then(|v| {
+            let sample = crate::others::last()?;
+            let total = sample.all.saturating_sub(v.CurrentUsage);
+            let top: Vec<(String, u64)> = sample.largest.into_iter().filter(|&(_, b)| b >= (16 << 20)).take(3).collect();
+            Some((total, top))
+        });
+        s.commit = commit;
+        (s.ram_used, s.ram_total, s.ram_free, s.commit_used, s.commit_total) =
+            (ram_used, ram_total, ram_free, commit_used, commit_total);
+        s.texture_queue = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(load);
+        s.texture_uploads = (load(&crate::draw::HEAP_TEXTURES), load(&crate::draw::HEAP_TEXTURE_BYTES));
+        s.pipelines_making = crate::pipeline::making();
+        s.pipelines = made;
+        s.pipeline_paths = paths;
+        s.shader_cache = crate::shader_cache::counts();
+        s.interval_ms = interval.map(|d| d.as_secs_f64() * 1e3);
+        s.title_interval_ms = title_interval.map(|d| d.as_secs_f64() * 1e3);
+        s.history.clone_from(&self.history);
+        s.now = t;
+        self.fresh = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
-        self.cost = now.elapsed();
     }
 
-    /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
-    pub(super) fn draw(
+    /// The window's messages since the last frame as egui's events, for a
+    /// screen `points` large.
+    fn events(points: egui::Vec2) -> (Vec<egui::Event>, egui::Modifiers) {
+        use input::Raw;
+        let mut modifiers = egui::Modifiers::default();
+        let mut events = Vec::new();
+        for (raw, mods) in input::take() {
+            modifiers = egui::Modifiers {
+                alt: mods.alt,
+                ctrl: mods.ctrl,
+                shift: mods.shift,
+                mac_cmd: false,
+                command: mods.ctrl,
+            };
+            let at = |[x, y]: [f32; 2]| egui::pos2(x * points.x, y * points.y);
+            events.push(match raw {
+                Raw::Moved(p) => egui::Event::PointerMoved(at(p)),
+                Raw::Button { at: p, button, pressed } => egui::Event::PointerButton {
+                    pos: at(p),
+                    button: match button {
+                        0 => egui::PointerButton::Primary,
+                        1 => egui::PointerButton::Secondary,
+                        _ => egui::PointerButton::Middle,
+                    },
+                    pressed,
+                    modifiers,
+                },
+                Raw::Wheel([x, y]) => egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(x, y),
+                    modifiers,
+                },
+                Raw::Key { vk, pressed, repeat } => {
+                    let Some(key) = input::key(vk) else { continue };
+                    egui::Event::Key { key, physical_key: None, pressed, repeat, modifiers }
+                }
+                Raw::Text(text) => egui::Event::Text(text),
+                Raw::Gone => egui::Event::PointerGone,
+            });
+        }
+        (events, modifiers)
+    }
+
+    /// Runs egui for this frame (with the menu open, every frame; the HUD
+    /// alone, when its numbers changed) and records its texture changes.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
         &mut self,
         host: &Host,
         list: &HostList,
+        size: (u32, u32),
+        pixels_per_point: f32,
+        menu: bool,
+        picker: bool,
+        modmenu: bool,
+        hud: bool,
+        speedo: bool,
+        speedo_metric: bool,
+        boot_welcome: Option<f32>,
+        toast: bool,
+    ) {
+        let ctx = self.ctx.get_or_insert_with(|| {
+            let ctx = egui::Context::default();
+            ui::apply_style(&ctx);
+            ctx
+        });
+        let interactive = menu || picker;
+        let points = egui::vec2(size.0 as f32 / pixels_per_point, size.1 as f32 / pixels_per_point);
+        let (events, modifiers) =
+            if interactive { Self::events(points) } else { (Vec::new(), egui::Modifiers::default()) };
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
+            time: Some(self.began.elapsed().as_secs_f64()),
+            modifiers,
+            events,
+            focused: true,
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(pixels_per_point);
+        let stats = &self.stats;
+        let state = &mut self.menu;
+        let actions = &mut self.actions;
+        let mark = self.mark.as_deref();
+        let banner = self.compile_banner.snapshot;
+        let ambient_on = crate::ambient::on();
+        let mut closed = false;
+        let output = ctx.run(raw, |ctx| {
+            if let Some(elapsed) = boot_welcome {
+                ui::boot_welcome(ctx, elapsed);
+            }
+            if hud {
+                ui::hud(ctx, stats);
+            }
+            if let Some(ref b) = banner {
+                ui::pipeline_compile_banner(ctx, b, hud);
+            }
+            if speedo {
+                let telemetry = overlay::feed::vehicle_telemetry();
+                if telemetry.in_vehicle {
+                    ui::vehicle_speedo(ctx, &telemetry, speedo_metric);
+                }
+            }
+            if let Some(text) = mark {
+                ui::rec_mark(ctx, text);
+            }
+            if toast {
+                ui::achievement_toast(ctx);
+            }
+            if modmenu && !menu && !picker {
+                overlay::modmenu::draw(ctx, stats);
+            }
+            if menu && !picker && !ui::menu(ctx, stats, state, ambient_on, actions) {
+                closed = true;
+            }
+            if picker {
+                overlay::picker::draw(ctx);
+            }
+        });
+        if closed {
+            overlay::set_menu(false);
+        }
+        ui::set_wants_keyboard(interactive && ctx.wants_keyboard_input());
+        input::set_cursor(match output.platform_output.cursor_icon {
+            egui::CursorIcon::Text => input::Cursor::Text,
+            egui::CursorIcon::PointingHand => input::Cursor::Hand,
+            egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeColumn => input::Cursor::SizeWe,
+            egui::CursorIcon::ResizeVertical | egui::CursorIcon::ResizeRow => input::Cursor::SizeNs,
+            egui::CursorIcon::ResizeNwSe => input::Cursor::SizeNwSe,
+            egui::CursorIcon::Grab | egui::CursorIcon::Grabbing | egui::CursorIcon::Move => input::Cursor::SizeAll,
+            _ => input::Cursor::Arrow,
+        });
+        self.primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        if let Some(painter) = self.painter.as_mut() {
+            painter.set_textures(host, list, &output.textures_delta);
+            painter.free_textures(list, &output.textures_delta);
+        }
+        self.fresh = false;
+    }
+
+    /// Records the overlay onto `back`, a buffer of the swap chain of that
+    /// size and format in the state to be copied into (and left in it), in
+    /// `list`, presenter slot `slot`'s.
+    pub(super) fn draw(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &HostList,
         back: &ID3D12Resource,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
-            return;
-        }
-        let began = Instant::now();
-        // Not the title's: the frame recorder leaves it out.
-        let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
-        }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines);
-        }
-        let (w, h) = size(scale);
-        // A resize can replace these buffers while this present is in flight.
-        list.keep(&buffers.card);
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                let upload = &buffers.uploads[buffers.turn].0;
-                list.keep(upload);
-                list.list.CopyResource(&buffers.card, upload);
-                list.list.ResourceBarrier(&[transition(
-                    &buffers.card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-            }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: buffers.pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
-            };
-            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
-        }
-        self.cost += began.elapsed();
+        self.draw_onto(host, slot, list, back, size, format, D3D12_RESOURCE_STATE_COPY_DEST, false);
     }
+
+    /// Records the overlay onto `target` (of that size and format, in state
+    /// `held`, and left in it), cleared to transparent first if `clear` (a
+    /// texture of its own: FSR frame generation lays it over each presented
+    /// frame). Whether anything was drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_onto(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &HostList,
+        target: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        held: D3D12_RESOURCE_STATES,
+        clear: bool,
+    ) -> bool {
+        let back = target;
+        self.last_size = (width, height);
+        let (menu, picker, modmenu, hud, speedo) = (
+            overlay::menu_open(),
+            overlay::picker::is_open(),
+            overlay::modmenu::is_open(),
+            overlay::hud_shown(),
+            overlay::speedo_shown(),
+        );
+        // Gameplay toasts defer while the F1 menu or Account Picker is open;
+        // explicit preview toasts triggered from the Achievements tab render
+        // right away so the player can test both styles and sounds live.
+        let toast = overlay::achievement_shown()
+            && !picker
+            && (!menu || crate::achieve::toast_is_preview());
+        let toast_id = if toast { crate::achieve::active_toast_id() } else { None };
+        let boot_logo = overlay::boot_logo_shown();
+        if boot_logo {
+            self.boot_logo_since.get_or_insert_with(Instant::now);
+        } else {
+            self.boot_logo_since = None;
+        }
+        let boot_elapsed = self.boot_logo_since.map_or(0.0, |t| t.elapsed().as_secs_f32());
+        let boot_animating = boot_logo && boot_elapsed < ui::BOOT_WELCOME_FADE_S + 0.05;
+        if !self.showing() {
+            return false;
+        }
+        if self.failed {
+            return false;
+        }
+        // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        if self.painter.is_none() {
+            match Painter::new(&host.device) {
+                Ok(painter) => self.painter = Some(painter),
+                Err(e) => {
+                    tracing::warn!(error = %e, "overlay: no painter; the HUD and menu are not shown");
+                    self.failed = true;
+                    return false;
+                }
+            }
+        }
+        let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
+        let banner_visible = self.compile_banner.snapshot.is_some();
+        let drawn_for = (
+            pixels_per_point,
+            (width, height),
+            menu,
+            picker,
+            modmenu,
+            hud,
+            speedo,
+            boot_logo,
+            banner_visible,
+            toast_id,
+        );
+        let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
+        let speedo_metric = overlay::speedo_metric();
+        let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
+        let modmenu_seq = if modmenu { overlay::modmenu::dirty_seq() } else { 0 };
+        let modmenu_dirty = modmenu && modmenu_seq != self.modmenu_seq;
+        let mark = rec_mark();
+        let marked = self.mark != mark;
+        if menu
+            || picker
+            || self.fresh
+            || speedo_dirty
+            || modmenu_dirty
+            || boot_animating
+            || banner_visible
+            || toast
+            || self.primitives.is_empty()
+            || self.drawn_for != drawn_for
+            || marked
+        {
+            self.mark = mark;
+            self.speedo_seq = speedo_seq;
+            self.speedo_metric = speedo_metric;
+            self.modmenu_seq = modmenu_seq;
+            self.run(
+                host,
+                list,
+                (width, height),
+                pixels_per_point,
+                menu,
+                picker,
+                modmenu,
+                hud,
+                speedo,
+                speedo_metric,
+                boot_logo.then_some(boot_elapsed),
+                toast,
+            );
+            self.drawn_for = drawn_for;
+        }
+        for action in std::mem::take(&mut self.actions) {
+            self.act(host, action);
+        }
+        let Some(painter) = self.painter.as_mut() else { return false };
+        let l = &list.list;
+        // SAFETY: an open list; the target is in `held` and goes back to it.
+        unsafe {
+            l.ResourceBarrier(&[transition(back, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if clear {
+                l.ClearRenderTargetView(host.rtv(Some(back), None), &[0.0; 4], None);
+            }
+        }
+        if let Err(e) =
+            painter.paint(host, slot, list, back, format, (width, height), pixels_per_point, &self.primitives)
+        {
+            tracing::warn!(error = %e, "overlay: not drawn; the HUD and menu are off for this run");
+            self.failed = true;
+        }
+        // SAFETY: as above.
+        unsafe {
+            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]);
+        }
+        !self.failed
+    }
+
+    /// Does what the menu asked for.
+    fn act(&self, host: &Host, action: Action) {
+        match action {
+            Action::Quit => {
+                crate::overlay::playtime::checkpoint();
+                close_title_window();
+            }
+            Action::Restart => {
+                crate::overlay::playtime::checkpoint();
+                victory_core::restart::request();
+                close_title_window();
+            }
+            Action::DumpCounters => {
+                let s = &self.stats;
+                let t = s.translators.unwrap_or_default();
+                tracing::info!(
+                    "menu: counters now: {:.1} fps, {:.1} ms a frame (p90 {:.1}, worst {:.0}); card busy {:.0}% ({:.1} ms), submit thread {:.1} ms, \
+                     copies {:.1} ms, textures {:.1} ms; translators {:.0} calls in {:.1} ms, {:.1} lists late by {:.1} ms (latest {:.1}); \
+                     video memory {:?} (used, budget), our commit {:.1} GiB, game RAM {:.1}/{:.1} GiB; texture queue {:?}; pipelines being made {}, \
+                     made/loaded/early {:?}, shader cache hits/misses {:?}",
+                    s.fps,
+                    s.frame_ms,
+                    s.p90_ms,
+                    s.max_ms,
+                    s.card_busy,
+                    s.card_ms,
+                    s.submit_ms,
+                    s.copies_ms,
+                    s.textures_ms,
+                    t.calls,
+                    t.ms,
+                    t.late_lists,
+                    t.late_ms,
+                    t.latest_ms,
+                    s.vram_local,
+                    ui::gib(s.commit),
+                    ui::gib(s.ram_used),
+                    ui::gib(s.ram_total),
+                    s.texture_queue,
+                    s.pipelines_making,
+                    s.pipelines,
+                    s.shader_cache,
+                );
+            }
+            Action::LogVideoMemory => host.log_video_memory("asked from the overlay's menu"),
+            Action::SavePipelines => {
+                tracing::info!("menu: saving the pipeline library");
+                crate::pipeline::save_pipeline_cache();
+            }
+            Action::Record => {
+                let Some(folder) = std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty()) else {
+                    return;
+                };
+                let go = std::path::Path::new(&folder).join("go");
+                let written = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&go, b""));
+                match written {
+                    Ok(()) => tracing::info!(file = %go.display(), "menu: the frame recorder's trigger written"),
+                    Err(e) => tracing::warn!(error = %e, file = %go.display(), "menu: the frame recorder's trigger not written"),
+                }
+            }
+        }
+    }
+}
+
+/// How busy a core was between two reads of its (idle, kernel + user)
+/// counters, in percent. A core's counters can step back between two
+/// reads (seen on a Ryzen 7 7700): that reads as idle rather than making
+/// `clamp(0, negative)` panic on the submitting thread.
+fn busy_pct((pi, pt): (i64, i64), (ni, nt): (i64, i64)) -> f32 {
+    let span = nt - pt;
+    if span <= 0 {
+        return 0.0;
+    }
+    let di = (ni - pi).clamp(0, span) as f32;
+    ((1.0 - di / span as f32) * 100.0).clamp(0.0, 100.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every character the lines use has its own picture, and no two look
-    /// alike.
-    #[test]
-    fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./- ").collect();
-        for (i, a) in used.iter().enumerate() {
-            assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
-            assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
-            for b in &used[i + 1..] {
-                assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
-            }
-        }
-    }
-
-    #[test]
-    fn a_box_is_painted() {
-        let lines = vec!["I".to_owned(), " i".to_owned()];
-        for scale in [1, 2, 4] {
-            let (width, height) = size(scale);
-            let pitch = (width * 4).next_multiple_of(256) as usize;
-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, scale, colours, pitch);
-            assert_eq!(picture.len(), pitch * height as usize);
-            let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
-            // The rim is black, the first letter's top row lit in its middle.
-            assert_eq!(at(0, 0), colours[0]);
-            assert_eq!(at((RIM + 2) * scale, RIM * scale), colours[1]);
-            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), colours[1]);
-            assert_eq!(at(RIM * scale, RIM * scale), colours[0]);
-            // Small letters are shown as capitals, a line and a cell on.
-            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);
-            // Nothing past a line's end.
-            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
-        }
-    }
 
     #[test]
     fn counters_that_went_back_to_nothing_count_from_there() {
@@ -474,5 +1088,85 @@ mod tests {
         (a.0[1], b.0[1]) = (50, 20);
         let c = b.since(a, 10.0);
         assert_eq!((c[0], c[1]), (2.0, 2.0));
+    }
+
+    #[test]
+    fn quantiles_of_the_recent_frames() {
+        let history: VecDeque<(f32, f32)> = (0..100).map(|i| (i as f32, i as f32 + 1.0)).collect();
+        assert_eq!(quantile(&history, 0.0, 0.9), Some(91.0));
+        assert_eq!(quantile(&history, 90.0, 0.0), Some(91.0));
+        assert_eq!(quantile(&history, 200.0, 0.5), None);
+    }
+
+    #[test]
+    fn busy_is_the_share_of_time_not_idle() {
+        assert_eq!(busy_pct((0, 0), (25, 100)), 75.0);
+        assert_eq!(busy_pct((0, 0), (100, 100)), 0.0);
+    }
+
+    #[test]
+    fn counters_that_step_back_do_not_panic() {
+        assert_eq!(busy_pct((10, 156_250), (10, 0)), 0.0);
+        assert_eq!(busy_pct((500, 1_000), (400, 900)), 0.0);
+        assert_eq!(busy_pct((500, 1_000), (400, 1_100)), 100.0);
+    }
+
+    /// The F3 HUD's identity: version, build, console, card and CPU, in the
+    /// order the panel shows them.
+    #[test]
+    fn the_f3_identity_names_the_build_the_console_and_the_hardware() {
+        assert!(!VERSION.is_empty(), "the product's version");
+        assert_eq!(
+            identity_lines("0.6.0", "68-g985d218a", "Series X", "AMD Radeon RX 9070 XT", "AMD Ryzen 7 9800X3D"),
+            [
+                "v0.6.0 (68-g985d218a) · Series X".to_owned(),
+                "GPU  AMD Radeon RX 9070 XT".to_owned(),
+                "CPU  AMD Ryzen 7 9800X3D".to_owned(),
+            ]
+        );
+    }
+
+    /// A part the build does not know is left out, not shown as an empty
+    /// label or a doubled separator.
+    #[test]
+    fn unknown_identity_parts_are_left_out() {
+        assert_eq!(identity_lines("", "", "", "", ""), ["Halyard".to_owned(), String::new(), String::new()]);
+        assert_eq!(
+            identity_lines("0.6.0", "", "Series S", "RX 9070 XT", ""),
+            ["v0.6.0 · Series S".to_owned(), "GPU  RX 9070 XT".to_owned(), String::new()]
+        );
+    }
+
+    #[test]
+    fn compile_banner_stays_hidden_for_fast_cached_loads() {
+        let t0 = Instant::now();
+        let mut banner = CompileBannerState::new(t0);
+        // 2,500 pre-warmed PSOs streaming from cache in 10 ms increments with 0 fresh compiles.
+        for i in 0..25u64 {
+            let t = t0 + Duration::from_millis(i * 10);
+            let done = i * 100;
+            let waiting = 2500 - done;
+            assert!(banner.update_with(t, t0, true, waiting, done, 0).is_none());
+        }
+        assert!(banner.update_with(t0 + Duration::from_millis(260), t0, true, 0, 2500, 0).is_none());
+    }
+
+    #[test]
+    fn compile_banner_shows_only_real_compiles_after_cached_loads() {
+        let t0 = Instant::now();
+        let mut banner = CompileBannerState::new(t0);
+        // Fast cached loads advance rapidly without showing the banner.
+        assert!(banner.update_with(t0, t0, true, 1000, 0, 0).is_none());
+        assert!(banner.update_with(t0 + Duration::from_millis(50), t0, true, 1, 999, 0).is_none());
+        // Last pipeline stalls >= 200 ms compiling fresh -> banner surfaces at 0 / 1 (not 999 / 1000).
+        let shown = banner
+            .update_with(t0 + Duration::from_millis(260), t0, true, 1, 999, 0)
+            .expect("stalled compile shows banner");
+        assert_eq!((shown.done, shown.total, shown.remaining), (0, 1, 1));
+        // Finishes -> holds at 1 / 1 ready.
+        let done = banner
+            .update_with(t0 + Duration::from_millis(900), t0, true, 0, 1000, 1)
+            .expect("finished banner holds");
+        assert_eq!((done.done, done.total, done.remaining), (1, 1, 0));
     }
 }

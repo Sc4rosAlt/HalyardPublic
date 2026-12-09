@@ -83,8 +83,8 @@ impl HostPolicy {
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
             let ours = victory_gpu::titlewrite::import(name, address);
-            // Descriptor heap hooks (KLBF_HEAP_HOOKS): copies into the hooked view heap go through our view.
-            let ours = victory_gpu::heap_hooks::import(name, ours);
+            // Renderer port #2: records copied into the view heap are marked.
+            let ours = victory_gpu::port_descriptors::import(name, ours);
             if ours != address {
                 return Some(ours);
             }

@@ -357,6 +357,9 @@ pub(super) struct Recorder {
     pub(super) held: Mutex<HashMap<u32, ID3D12Resource>>,
     /// What could not be recorded, with how often.
     problems: Mutex<BTreeMap<String, u64>>,
+    /// Reserved resources by id: the tile regions mapped into them so far,
+    /// as [`Place::Reserved`] holds them.
+    pub(super) tiles: Mutex<HashMap<u32, Vec<[u32; 10]>>>,
     /// Submissions and presents, one at a time.
     pub(super) submits: Mutex<snap::Phase>,
 }
@@ -446,6 +449,7 @@ impl Recorder {
             writes: Mutex::default(),
             held: Mutex::default(),
             problems: Mutex::default(),
+            tiles: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
     }
@@ -557,6 +561,8 @@ impl Recorder {
                 .get(heap)
                 .map_or(gpu::Seen::No, |h| gpu::seen(&h.props)),
             Place::BackBuffer {} => gpu::Seen::No,
+            // Tiles of heaps in the card's memory (the host's own heaps).
+            Place::Reserved { .. } => gpu::Seen::No,
         };
         let subs = gpu::subresources(&desc);
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
@@ -629,6 +635,7 @@ impl Recorder {
                 }
                 lock(&self.states).remove(id);
                 lock(&self.names).remove(&id);
+                lock(&self.tiles).remove(&id);
             }
             Gone::List { ptr } => {
                 write(&self.lists).remove(&ptr);
@@ -980,12 +987,15 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
     );
     set!(t, ID3D12Device1_Vtbl.CreatePipelineLibrary = create_library);
     set!(t, ID3D12Device2_Vtbl.CreatePipelineState = create_stream);
+    set!(
+        t,
+        ID3D12Device_Vtbl.CreateReservedResource = create_reserved
+    );
     let _ = device_rest(t);
 }
 
 fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, DEVICE, NAMES:
-        ID3D12Device_Vtbl.CreateReservedResource,
         ID3D12Device_Vtbl.OpenSharedHandle,
         ID3D12Device4_Vtbl.CreateCommandList1,
         ID3D12Device4_Vtbl.CreateCommittedResource1,
@@ -1005,12 +1015,12 @@ fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)]
 
 fn queue_table(t: &mut [usize; hook::SLOTS]) {
     set!(t, ID3D12CommandQueue_Vtbl.ExecuteCommandLists = execute);
+    set!(t, ID3D12CommandQueue_Vtbl.UpdateTileMappings = update_tiles);
     let _ = queue_rest(t);
 }
 
 fn queue_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, QUEUE, NAMES:
-        ID3D12CommandQueue_Vtbl.UpdateTileMappings,
         ID3D12CommandQueue_Vtbl.CopyTileMappings,
         ID3D12CommandQueue_Vtbl.Wait,
     );
@@ -1180,6 +1190,7 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
+    set!(t, ID3D12GraphicsCommandList7_Vtbl.Barrier = enhanced_barrier);
     let _ = list_rest(t);
 }
 
@@ -1208,7 +1219,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList4_Vtbl.DispatchRays,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRate,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRateImage,
-        ID3D12GraphicsCommandList7_Vtbl.Barrier,
         ID3D12GraphicsCommandList8_Vtbl.OMSetFrontAndBackStencilRef,
         ID3D12GraphicsCommandList9_Vtbl.RSSetDepthBias,
         ID3D12GraphicsCommandList9_Vtbl.IASetIndexBufferStripCutValue,
@@ -1623,6 +1633,7 @@ unsafe extern "system" fn create_heap(
             let id = r.id();
             lock(&r.heaps).insert(id, heap_of(id, &*desc));
             r.ids.set(p as usize, id);
+            r.tell_gone(&*borrow::<ID3D12Heap>(p), Gone::Heap { id, ptr: p as usize });
         }
         hr
     }
@@ -1695,11 +1706,117 @@ unsafe extern "system" fn create_placed(
                 r.problem("a heap opened from existing memory: a replay makes one like it");
                 lock(&r.heaps).insert(id, heap_of(id, &d));
                 r.ids.set(heap as usize, id);
+                // (Followed to its end: a heap opened later at the same
+                // address of ours is another one, of its own size. Taken for
+                // this one, its resources did not fit in it in a replay.)
+                r.tell_gone(&*borrow::<ID3D12Heap>(heap), Gone::Heap { id, ptr: heap as usize });
                 id
             });
             r.add(p, Place::Placed { heap, offset }, state.0, clear_of(clear));
         }
         hr
+    }
+}
+
+unsafe extern "system" fn create_reserved(
+    this: Ptr,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: as above.
+    unsafe {
+        let hr = own!(this, ID3D12Device_Vtbl.CreateReservedResource)(
+            this, desc, state, clear, iid, out,
+        );
+        if let Some((r, p)) = made(hr, out) {
+            // The regions mapped are with the recorder (`Recorder::tiles`)
+            // until the frame is written.
+            let place = Place::Reserved {
+                regions: Vec::new(),
+            };
+            r.add(p, place, state.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+/// Tile regions mapped into a reserved resource, kept for the replay: each
+/// region of the call once, as mapped or (all ranges null) unmapped.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn update_tiles(
+    this: Ptr,
+    resource: Ptr,
+    count: u32,
+    starts: *const D3D12_TILED_RESOURCE_COORDINATE,
+    sizes: *const D3D12_TILE_REGION_SIZE,
+    heap: Ptr,
+    ranges: u32,
+    flags: *const D3D12_TILE_RANGE_FLAGS,
+    offsets: *const u32,
+    counts: *const u32,
+    mapping: D3D12_TILE_MAPPING_FLAGS,
+) {
+    // SAFETY: as above: the arrays are the caller's, `count` regions and
+    // `ranges` ranges long where given.
+    unsafe {
+        own!(this, ID3D12CommandQueue_Vtbl.UpdateTileMappings)(
+            this, resource, count, starts, sizes, heap, ranges, flags, offsets, counts, mapping,
+        );
+        if ours() || resource.is_null() || count == 0 {
+            return;
+        }
+        let Some(r) = recorder() else { return };
+        let Some(id) = r.ids.get(resource as usize) else {
+            r.problem("tiles were mapped into a resource not seen made");
+            return;
+        };
+        let flag = |i: u32| {
+            if flags.is_null() {
+                0
+            } else {
+                (*flags.add(i as usize)).0
+            }
+        };
+        let null = heap.is_null()
+            || (ranges > 0 && (0..ranges).all(|i| flag(i) & D3D12_TILE_RANGE_FLAG_NULL.0 != 0));
+        if !null && (0..ranges).any(|i| flag(i) != D3D12_TILE_RANGE_FLAG_NONE.0) {
+            r.problem("tile ranges skipped, reused or partly null are replayed as mapped");
+        }
+        if starts.is_null() {
+            r.problem(
+                "a tile mapping of a whole resource (no start coordinates) is not in the capture",
+            );
+            return;
+        }
+        let mut all = lock(&r.tiles);
+        let list = all.entry(id).or_default();
+        for i in 0..count as usize {
+            let at = *starts.add(i);
+            // Without sizes, each region is one tile.
+            let size = if sizes.is_null() {
+                D3D12_TILE_REGION_SIZE {
+                    NumTiles: 1,
+                    ..Default::default()
+                }
+            } else {
+                *sizes.add(i)
+            };
+            list.push([
+                at.Subresource,
+                at.X,
+                at.Y,
+                at.Z,
+                size.NumTiles,
+                u32::from(size.UseBox.as_bool()),
+                size.Width,
+                u32::from(size.Height),
+                u32::from(size.Depth),
+                u32::from(null),
+            ]);
+        }
     }
 }
 
@@ -2314,6 +2431,69 @@ unsafe extern "system" fn barrier(this: Ptr, n: u32, all: *const D3D12_RESOURCE_
                 .collect();
             Cmd::Barriers { all }
         });
+    }
+}
+
+/// An enhanced `Barrier` call: the host layer makes global ones (a wait for
+/// all work, and the precise barriers of `VICTORY_PRECISE_BARRIERS`).
+unsafe extern "system" fn enhanced_barrier(this: Ptr, n: u32, groups: *const D3D12_BARRIER_GROUP) {
+    // SAFETY: as above; a group's type says which of its parts holds, and
+    // each part has its count.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList7_Vtbl.Barrier)(this, n, groups);
+        let read = |r: &Recorder| {
+            let (mut globals, mut buffers, mut textures) = (Vec::new(), Vec::new(), Vec::new());
+            for g in std::slice::from_raw_parts(groups, n as usize) {
+                let count = g.NumBarriers as usize;
+                match g.Type {
+                    D3D12_BARRIER_TYPE_GLOBAL => {
+                        for b in std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, count) {
+                            globals.push([
+                                b.SyncBefore.0 as u32,
+                                b.SyncAfter.0 as u32,
+                                b.AccessBefore.0 as u32,
+                                b.AccessAfter.0 as u32,
+                            ]);
+                        }
+                    }
+                    D3D12_BARRIER_TYPE_BUFFER => {
+                        for b in std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, count) {
+                            buffers.push(wire::BufferBarrier {
+                                sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                                access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                                res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
+                                offset: b.Offset,
+                                size: b.Size,
+                            });
+                        }
+                    }
+                    _ => {
+                        for b in std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, count) {
+                            let s = &b.Subresources;
+                            textures.push(wire::TextureBarrier {
+                                sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                                access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                                layout: [b.LayoutBefore.0 as u32, b.LayoutAfter.0 as u32],
+                                res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
+                                subs: [
+                                    s.IndexOrFirstMipLevel,
+                                    s.NumMipLevels,
+                                    s.FirstArraySlice,
+                                    s.NumArraySlices,
+                                    s.FirstPlane,
+                                    s.NumPlanes,
+                                ],
+                                flags: b.Flags.0 as u32,
+                            });
+                        }
+                    }
+                }
+            }
+            Cmd::Enhanced { globals, buffers, textures }
+        };
+        // (Layouts of textures are not states the replay follows: such a
+        // call is replayed as recorded.)
+        note(this, read);
     }
 }
 

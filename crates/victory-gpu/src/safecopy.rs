@@ -6,10 +6,11 @@
 //! page instead of faulting: some 35,000 calls a frame, each of which locks
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
-//! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
-//! [`crate::watch`] (`on_write`, the first in the process), which opens a
-//! block we guard ourselves and lets the copy go on, and otherwise sends it
-//! to its failing exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
+//! [`copy`] is one `rep movsb` (32-byte SSE2 moves under [`small_copy`]'s
+//! limit). A fault in it is taken by the handler of [`crate::watch`]
+//! (`on_write`, the first in the process), which opens a block we guard
+//! ourselves and lets the copy go on, and otherwise sends it to its failing
+//! exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
 
 use std::sync::OnceLock;
 
@@ -18,7 +19,8 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
-    // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
+    // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
+    // ([`small_copy`]); eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
     "victory_safe_copy:",
@@ -28,6 +30,49 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
+    // Under the limit ([`small_copy`]): 32-byte SSE2 moves, then 8-byte ones
+    // and single bytes, all inside the fault range, so a fault leaves through
+    // the failing exit as one in `rep movsb` does. `rep movsb` starts slowly
+    // on Zen 2: 256-byte pieces went 3.9-6.0 GB/s against memcpy's 15-16 GB/s
+    // (Darner's copy_costs on a Ryzen 7 3700X); from 4 KiB it is as fast as
+    // anything (memory bound).
+    "cmp rcx, r9",
+    "jae 17f",
+    "cmp rcx, 32",
+    "jb 13f",
+    "12:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "cmp rcx, 32",
+    "jae 12b",
+    "13:",
+    "cmp rcx, 8",
+    "jb 15f",
+    "14:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 14b",
+    "15:",
+    "test rcx, rcx",
+    "jz victory_safe_copy_after",
+    "16:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 16b",
+    "jmp victory_safe_copy_after",
+    "17:",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -80,21 +125,16 @@ std::arch::global_asm!(
     ".globl victory_safe_merge_after",
     ".globl victory_safe_merge_failed",
     // rcx title memory, rdx what the card holds, r8 what it held when last
-    // looked at, r9 blocks of 32 bytes, fifth where the three counts go,
-    // sixth whether the title wins. Where a byte of the second differs from
-    // the third, it goes into title memory (as whole dwords, and only dwords
-    // that then differ from what is there) and into the third; each block of
-    // title memory is read just before it is written. If the title wins, a
-    // byte of title memory that differs from the third (the title wrote it
-    // since) is not replaced, and the third keeps its byte there. rax: the
-    // blocks left when a page of title memory could not be read or written
-    // (0: all done). The counts: blocks in which the second and third
-    // differed, dwords stored in title memory, bytes the title kept. The
-    // last is summed in the call's home space ([rsp + 8], the callee's).
+    // looked at, r9 blocks of 32 bytes, fifth where the two counts go. Where
+    // a byte of the second differs from the third, it goes into title memory
+    // (as whole dwords, and only dwords that then differ from what is there)
+    // and into the third; each block of title memory is read just before it
+    // is written. rax: the blocks left when a page of title memory could not
+    // be read or written (0: all done). The counts: blocks in which the
+    // second and third differed, dwords stored in title memory.
     "victory_safe_merge:",
     "xor r10d, r10d",
     "xor r11d, r11d",
-    "mov qword ptr [rsp + 8], 0",
     "test r9, r9",
     "jz 6f",
     "vpcmpeqd ymm5, ymm5, ymm5",
@@ -106,19 +146,6 @@ std::arch::global_asm!(
     "je 5f",
     "victory_safe_merge_at:",
     "vmovdqu ymm2, ymmword ptr [rcx]",
-    "cmp dword ptr [rsp + 48], 0",
-    "je 8f",
-    // ymm4: bytes the card changed that the title changed too.
-    "vpcmpeqb ymm4, ymm2, ymmword ptr [r8]",
-    "vpor ymm4, ymm4, ymm1",
-    "vpxor ymm4, ymm4, ymm5",
-    "vpmovmskb eax, ymm4",
-    "popcnt eax, eax",
-    "add qword ptr [rsp + 8], rax",
-    // Kept from title memory; the third keeps its own there.
-    "vpor ymm1, ymm1, ymm4",
-    "vpblendvb ymm0, ymm0, ymmword ptr [r8], ymm4",
-    "8:",
     "vpblendvb ymm3, ymm0, ymm2, ymm1",
     "vpcmpeqd ymm4, ymm3, ymm2",
     "vmovmskps eax, ymm4",
@@ -150,14 +177,49 @@ std::arch::global_asm!(
     "mov rax, qword ptr [rsp + 40]",
     "mov qword ptr [rax], r10",
     "mov qword ptr [rax + 8], r11",
-    "mov r10, qword ptr [rsp + 8]",
-    "mov qword ptr [rax + 16], r10",
     "mov rax, r9",
+    "ret",
+    ".globl victory_safe_changed",
+    ".globl victory_safe_changed_at",
+    ".globl victory_safe_changed_after",
+    ".globl victory_safe_changed_failed",
+    // rcx title memory, rdx what was last seen there, r8 records of 32
+    // bytes, r9 a bit per record (zeroed by the caller): each record of
+    // title memory is read once; where it differs from the one last seen it
+    // goes over that one, and then its bit is set. eax: whether all could
+    // be read (where one could not, those before it are done).
+    "victory_safe_changed:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_changed_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_changed_after:",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 4f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "3:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_changed_failed:",
+    "vzeroupper",
+    "xor eax, eax",
     "ret",
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -165,10 +227,31 @@ unsafe extern "system" {
     fn victory_safe_put_at();
     fn victory_safe_put_after();
     fn victory_safe_put_failed();
-    fn victory_safe_merge(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 3], wins: u32) -> usize;
+    fn victory_safe_merge(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed_at();
+    fn victory_safe_changed_after();
+    fn victory_safe_changed_failed();
+}
+
+/// The records of 32 bytes at `title` (`records` of them) that differ from
+/// those in `seen`: each is read once, goes over the one in `seen`, and gets
+/// its bit in `bits` (record n: bit n % 64 of word n / 64). False if a page
+/// of title memory could not be read: then the records before it are done,
+/// and the others are as they were.
+///
+/// # Safety
+/// `seen` holds `records * 32` bytes of ours that nothing else reads or
+/// writes meanwhile, and `bits` at least `records.div_ceil(64)` words, all
+/// 0; `title` is as [`copy`]'s source. [`on`] must have been asked.
+pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
+    assert!(bits.len() >= records.div_ceil(64));
+    // SAFETY: a fault reading title memory leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
 }
 
 /// What [`merge`] did.
@@ -180,77 +263,6 @@ pub(crate) struct Merged {
     pub(crate) dwords: u64,
     /// Whether title memory could be read and written wherever it had to be.
     pub(crate) there: bool,
-    /// Bytes the card changed that the title kept ([`title_wins`]).
-    pub(crate) spared: u64,
-}
-
-/// Whether a byte the card changed stays the title's where the title changed
-/// it too since it was last looked at (`KLBF_TITLE_WINS`, on by default; `=0`:
-/// the card's byte goes in, as before).
-///
-/// What the copy holds for a byte (`held`) is what title memory held when it
-/// was last taken or landed. Title memory that differs from it there is a
-/// write of the title's that no refresh has seen yet: the card's byte over
-/// it is late or misplaced. One such landing put a character's vertex
-/// positions over the title's notes in a page of its transient memory it had
-/// just taken again (the stop at +0x4e9b54a, reading through two floats).
-/// On the console the card cannot write a page the processor took back.
-pub(crate) fn title_wins() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KLBF_TITLE_WINS").is_none_or(|v| v != "0"))
-}
-
-/// Where the title kept bytes: landing into copies in the card's memory,
-/// into copies in the PC's memory, the relay's merge piece by piece.
-pub(crate) const SPARED_CARD: usize = 0;
-pub(crate) const SPARED_BACK: usize = 1;
-pub(crate) const SPARED_RELAY: usize = 2;
-/// (Halyard 29/11) The merge of a waited-for submission's card copies (`Shadow::card_merge`).
-pub(crate) const SPARED_SETTLE: usize = 3;
-const SPARED_PATHS: [&str; 4] =
-    ["landing into copies in the card's memory", "landing into copies in the PC's memory", "the relay's merge", "the merge of a waited-for submission"];
-
-/// Per path: bytes and stretches (of at most a 4 KiB page) since the last
-/// line, and bytes since the start.
-static SPARED: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 4];
-
-/// `bytes` the title kept in a stretch of title memory at `address` (path
-/// `path`); the first few such stretches are logged with their address.
-pub(crate) fn spared(path: usize, address: usize, bytes: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if bytes == 0 {
-        return;
-    }
-    let s = &SPARED[path];
-    s[0].fetch_add(bytes, Relaxed);
-    s[1].fetch_add(1, Relaxed);
-    s[2].fetch_add(bytes, Relaxed);
-    if LOGGED.fetch_add(1, Relaxed) < 16 {
-        tracing::warn!(
-            "KLBF_TITLE_WINS: the title kept {bytes} bytes the card wrote at {address:#x} ({}): it wrote them after the copy was taken",
-            SPARED_PATHS[path]
-        );
-    }
-}
-
-/// For the frame-rate line (every 5 s): what the title kept since the last.
-pub(crate) fn log_spared() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let s: Vec<[u64; 3]> = SPARED.iter().map(|s| [s[0].swap(0, Relaxed), s[1].swap(0, Relaxed), s[2].load(Relaxed)]).collect();
-    if s.iter().all(|s| s[2] == 0) && !title_wins() {
-        return;
-    }
-    let part = |p: usize| format!("{} {} bytes in {} stretches ({} since the start)", SPARED_PATHS[p], s[p][0], s[p][1], s[p][2]);
-    tracing::info!(
-        "bytes the card wrote that the title kept, having written them after the copy was taken (KLBF_TITLE_WINS={}), since the \
-         last line: {}; {}; {}; {}",
-        u8::from(title_wins()),
-        part(SPARED_CARD),
-        part(SPARED_BACK),
-        part(SPARED_RELAY),
-        part(SPARED_SETTLE),
-    );
 }
 
 /// What shaders wrote goes into title memory: every byte of `now` that
@@ -264,16 +276,12 @@ pub(crate) fn log_spared() {
 /// `now` if `take` says so (the caller has the card's bytes nowhere else),
 /// else it stays.
 ///
-/// With `wins` ([`title_wins`]) a byte of title memory that differs from
-/// `held` is not replaced, and `held` keeps its byte there (counted in
-/// `spared`).
-///
 /// # Safety
 /// `now` and `held` are `len` bytes of ours, not overlapping, that nothing
 /// else writes (but for `now` the card: it is read once); `title` is as
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
-pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool, wins: bool) -> Merged {
+pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -284,16 +292,10 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             // SAFETY: inside the stretch.
             unsafe {
                 let byte = now.add(at).read_volatile();
-                let was = held.add(at).read();
                 let mut there = 0u8;
-                if byte != was {
+                if byte != held.add(at).read() {
                     out.new += 1;
                     let mut ok = copy(&mut there, title.add(at), 1);
-                    if ok && wins && there != was {
-                        out.spared += 1;
-                        at += 1;
-                        continue;
-                    }
                     if ok && there != byte {
                         ok = copy(title.add(at), &byte, 1);
                         out.dwords += u64::from(ok);
@@ -308,7 +310,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             continue;
         }
         let into = address % 32;
-        let mut counts = [0u64; 3];
+        let mut counts = [0u64; 2];
         if into != 0 || left < 32 {
             // Part of a block: in a block of its own, equal beside the part.
             let n = (32 - into).min(left) & !3;
@@ -319,7 +321,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts, u32::from(wins));
+                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -328,7 +330,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts, u32::from(wins)) };
+            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -341,7 +343,6 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         }
         out.new += counts[0];
         out.dwords += counts[1];
-        out.spared += counts[2];
     }
     out
 }
@@ -440,9 +441,45 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's; the limit is the same for every call.
+    unsafe { copy_with_limit(dst, src, len, small_copy()) }
+}
+
+/// [`copy`], with the small-copy limit given: copies under `limit` bytes go
+/// by SSE2 moves and the rest by `rep movsb` (`0`: all by `rep movsb`). Tests
+/// call it to try both methods on the same bytes.
+///
+/// # Safety
+/// As [`copy`]'s.
+unsafe fn copy_with_limit(dst: *mut u8, src: *const u8, len: usize, limit: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { victory_safe_copy(dst, src, len, limit) != 0 }
+}
+
+/// The small-copy limit unless `VICTORY_SMALL_COPY_KB` says otherwise: 1024
+/// bytes, Darner's measured value (`rep movsb` copied 256-byte pieces at
+/// 3.9-6.0 GB/s against a plain memcpy's 15-16 GB/s; from 4 KiB the two were
+/// alike, on a Ryzen 7 3700X).
+const SMALL_COPY_DEFAULT: usize = 1024;
+
+/// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
+/// (`VICTORY_SMALL_COPY_KB=<KiB>`, at least 16, `0`: all by `rep movsb`, as
+/// before). Unset: [`SMALL_COPY_DEFAULT`].
+fn small_copy() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| small_copy_from(std::env::var("VICTORY_SMALL_COPY_KB").ok().as_deref()))
+}
+
+/// [`small_copy`] for a value of `VICTORY_SMALL_COPY_KB`: 0 for `0`; KiB
+/// clamped to at least 16 otherwise; [`SMALL_COPY_DEFAULT`] when unset or not
+/// a number.
+fn small_copy_from(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(kib) => kib.max(16).saturating_mul(1024),
+        None => SMALL_COPY_DEFAULT,
+    }
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -456,6 +493,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_changed_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
 }
@@ -464,8 +505,9 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
-        VirtualFree, VirtualProtect,
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        VirtualQuery,
     };
 
     struct Pages(*mut u8, usize);
@@ -509,6 +551,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The switch: unset is Darner's 1024 bytes, `0` turns the small method
+    /// off, values are KiB and at least 16, and anything else is the default.
+    #[test]
+    fn the_small_copy_limit_is_read_or_the_default() {
+        assert_eq!(small_copy_from(None), SMALL_COPY_DEFAULT);
+        for junk in ["", " ", "x", "-16", "16.0", "0x10"] {
+            assert_eq!(small_copy_from(Some(junk)), SMALL_COPY_DEFAULT, "{junk:?}");
+        }
+        assert_eq!(small_copy_from(Some("0")), 0);
+        // At least 16 KiB: a smaller number is raised, not made smaller.
+        assert_eq!(small_copy_from(Some("1")), 16 << 10);
+        assert_eq!(small_copy_from(Some("16")), 16 << 10);
+        assert_eq!(small_copy_from(Some(" 32 ")), 32 << 10);
+        assert_eq!(small_copy_from(Some("1024")), 1 << 20);
+    }
+
+    /// Both methods copy the same bytes at every length and alignment: the
+    /// small path is SSE2 moves up to its limit, the other `rep movsb`.
+    #[test]
+    fn both_copy_methods_copy_identical_bytes() {
+        assert!(on());
+        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        a.fill();
+        for len in [
+            0usize, 1, 3, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023, 1024,
+            1025, 4096, 4097, 60_000,
+        ] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+                // 0: all by `rep movsb`; usize::MAX: all by SSE2 moves.
+                for limit in [0usize, usize::MAX] {
+                    // SAFETY: inside the two allocations.
+                    unsafe {
+                        std::ptr::write_bytes(b.0, 0xEE, b.1);
+                        let done = copy_with_limit(b.0.add(da), a.0.add(sa), len, limit);
+                        assert!(done, "limit {limit} len {len}");
+                        let to = std::slice::from_raw_parts(b.0, b.1);
+                        let from = std::slice::from_raw_parts(a.0, a.1);
+                        assert_eq!(to[da..da + len], from[sa..sa + len], "limit {limit} len {len}");
+                        assert!(
+                            to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE),
+                            "limit {limit} len {len} bytes beside the copy"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A page that is not there fails the copy by either method, and the
+    /// pages beside it still go through.
+    #[test]
+    fn both_copy_methods_fail_a_missing_page() {
+        assert!(on());
+        let (a, b) = (Pages::new(2 << 12), Pages::new(2 << 12));
+        a.fill();
+        let mut old = 0;
+        for limit in [0usize, usize::MAX] {
+            // SAFETY: pages of our allocations; the source's second is gone.
+            unsafe {
+                assert!(copy(b.0, a.0, 4096));
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+                assert!(!copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
+                assert!(!copy_with_limit(b.0.add(1), a.0.add(4000), 1200, limit), "limit {limit}");
+                assert!(copy_with_limit(b.0, a.0, 4096, limit), "limit {limit}");
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+                assert!(copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
+            }
+        }
+    }
+
+    /// The records that differ get their bits and go over those last seen;
+    /// a page that is not there fails, with the records before it done.
+    #[test]
+    fn changed_records_are_found_and_taken() {
+        assert!(on());
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        let records: usize = (3 << 12) / 32;
+        // SAFETY: inside the allocation.
+        let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
+        let mut seen = title.clone();
+        let mut differ = Vec::new();
+        for n in [0usize, 1, 63, 64, 65, 200, 383] {
+            seen[n * 32 + n % 32] ^= 0x11;
+            differ.push(n);
+        }
+        let mut bits = vec![0u64; records.div_ceil(64)];
+        // SAFETY: inside the allocation; `seen` and `bits` are ours.
+        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
+        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
+        assert_eq!(found, differ);
+        assert_eq!(seen, title);
+        bits.fill(0);
+        // SAFETY: as above.
+        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
+        assert!(bits.iter().all(|&b| b == 0));
+        // The second page is not there: records 0 and 200 (on the third) differ.
+        for n in [0usize, 200] {
+            seen[n * 32] ^= 0x22;
+        }
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        let mut bits = vec![0u64; records.div_ceil(64)];
+        // SAFETY: as above; the page that is not there fails the call.
+        assert!(!unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
+        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
+        assert_eq!(found, [0]);
+        assert_eq!(seen[..32], title[..32]);
+        assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
     }
 
     /// The dwords that changed are stored, and no byte of any other, at
@@ -600,78 +753,25 @@ mod tests {
             if round % 7 == 0 {
                 now.iter_mut().for_each(|b| *b = b.wrapping_add(1));
             }
-            // Half the rounds the title wins where it wrote too.
-            let wins = round % 4 >= 2;
             // SAFETY: inside the allocation and the vectors.
             let done = unsafe {
                 std::ptr::copy_nonoverlapping(title.as_ptr(), pages.0, 512);
-                merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, round % 2 == 0, wins)
+                merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, round % 2 == 0)
             };
             assert!(done.there);
             // SAFETY: inside the allocation.
             let there = unsafe { std::slice::from_raw_parts(pages.0, 512) };
-            let mut spared = 0;
             for i in 0..512 {
-                let changed = (from..to).contains(&i) && now[i - from] != was[i - from];
-                let kept = changed && wins && title[i] != base[i];
-                spared += u64::from(kept);
-                let expect = if changed && !kept { now[i - from] } else { title[i] };
+                let wrote = (from..to).contains(&i) && now[i - from] != was[i - from];
+                let expect = if wrote { now[i - from] } else { title[i] };
                 assert_eq!(there[i], expect, "round {round} byte {i} of {from}..{to}");
-                if (from..to).contains(&i) {
-                    let expect = if kept { was[i - from] } else { now[i - from] };
-                    assert_eq!(held[i - from], expect, "round {round} held {i}");
-                }
             }
-            assert_eq!(done.spared, spared, "round {round}");
+            assert_eq!(held, now, "round {round}");
             assert_eq!(done.new == 0, was == now);
-            // Found merged already: only what the title kept is found again.
-            let (there0, held0) = (there.to_vec(), held.clone());
+            // Found merged already.
             // SAFETY: as above.
-            let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false, wins) };
-            assert_eq!((again.dwords, again.there, again.spared), (0, true, spared), "round {round}");
-            assert_eq!(again.new == 0, spared == 0);
-            // SAFETY: as above.
-            assert_eq!(unsafe { std::slice::from_raw_parts(pages.0, 512) }, &there0[..]);
-            assert_eq!(held, held0);
-        }
-    }
-
-    /// The title wins: a merge where the title wrote after the copy was
-    /// taken keeps the title's bytes (and the copy's reference there); where
-    /// it did not, the card's bytes go in as before. Without it the card's
-    /// go in everywhere.
-    #[test]
-    fn the_title_keeps_what_it_wrote_after_the_copy_was_taken() {
-        assert!(on());
-        let pages = Pages::new(1 << 12);
-        let base: Vec<u8> = (0..256u32).map(|i| i as u8).collect();
-        // The card wrote vertex-like floats over the whole stretch.
-        let now: Vec<u8> = (0..256u32).map(|i| (i as u8) ^ 0x5a).collect();
-        // The title took the page back and wrote a node of 0x18 bytes at
-        // 0x48 (and one odd byte at 0xa1) after the copy was taken.
-        let mut title = base.clone();
-        title[0x48..0x60].fill(0xc3);
-        title[0xa1] = 0x11;
-        for wins in [true, false] {
-            let mut held = base.clone();
-            // SAFETY: inside the allocation and the vectors; from byte 1 on,
-            // so that the ends go byte by byte.
-            let done = unsafe {
-                std::ptr::copy_nonoverlapping(title.as_ptr(), pages.0, 256);
-                merge(pages.0.add(1), now[1..].as_ptr(), held[1..].as_mut_ptr(), 255, true, wins)
-            };
-            // SAFETY: inside the allocation.
-            let there = unsafe { std::slice::from_raw_parts(pages.0, 256) };
-            for i in 1..256 {
-                let title_wrote = (0x48..0x60).contains(&i) || i == 0xa1;
-                if wins && title_wrote {
-                    assert_eq!((there[i], held[i]), (title[i], base[i]), "the title's byte at {i:#x}");
-                } else {
-                    assert_eq!((there[i], held[i]), (now[i], now[i]), "the card's byte at {i:#x}");
-                }
-            }
-            assert_eq!(there[0], base[0]);
-            assert_eq!(done.spared, if wins { 0x18 + 1 } else { 0 });
+            let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false) };
+            assert_eq!(again, Merged { new: 0, dwords: 0, there: true });
         }
     }
 
@@ -696,7 +796,7 @@ mod tests {
                     } else {
                         VirtualProtect(pages.0.cast(), 4096, PAGE_READONLY, &mut old);
                     }
-                    let done = merge(pages.0.add(at), now.as_ptr(), held.as_mut_ptr(), len, take, false);
+                    let done = merge(pages.0.add(at), now.as_ptr(), held.as_mut_ptr(), len, take);
                     VirtualAlloc(pages.0.cast(), 4096, MEM_COMMIT, PAGE_READWRITE);
                     VirtualProtect(pages.0.cast(), 4096, PAGE_READWRITE, &mut old);
                     done
@@ -706,7 +806,7 @@ mod tests {
                 // Nothing to put: nothing fails.
                 let mut held = now.clone();
                 // SAFETY: as above; the addresses are no one's.
-                let done = unsafe { merge(std::ptr::without_provenance_mut(0x1000 + at), now.as_ptr(), held.as_mut_ptr(), len, take, true) };
+                let done = unsafe { merge(std::ptr::without_provenance_mut(0x1000 + at), now.as_ptr(), held.as_mut_ptr(), len, take) };
                 assert!(done.there && done.new == 0);
             }
         }
@@ -751,7 +851,7 @@ mod tests {
                     }
                 }
                 // SAFETY: the allocation, whole.
-                let done = unsafe { merge(base as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false, round % 2 == 0) };
+                let done = unsafe { merge(base as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
                 assert!(done.there);
                 for i in (2..1024).step_by(4) {
                     let expect = u32::from_le_bytes(now[i * 4..i * 4 + 4].try_into().unwrap());
@@ -779,57 +879,6 @@ mod tests {
                 b[at] = 8;
                 // SAFETY: as above.
                 assert!(unsafe { differ(a.as_ptr(), b.as_ptr(), len) }, "{len} {at}");
-            }
-        }
-    }
-
-    /// What the copies cost (ignored: a measurement): 64 KiB pieces of
-    /// scattered memory into a buffer the card reads, by the kernel and here.
-    #[test]
-    #[ignore]
-    fn copy_costs() {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        assert!(on());
-        let Some(host) = crate::host::host() else { return };
-        const N: usize = 128 << 20;
-        let from = Pages::new(N);
-        from.fill();
-        let (_buffer, shared) = host.shared_buffer(N as u64).expect("a shared buffer");
-        let plain = Pages::new(N);
-        plain.fill();
-        for (what, to) in [("a buffer the card reads", shared), ("plain memory", plain.0)] {
-            for piece in [256usize, 4 << 10, 64 << 10] {
-                let count = (N / piece).min(4096);
-                // A different, scattered piece each time.
-                let at = |i: usize| (i * 7919 % (N / piece)) * piece;
-                let time = |f: &dyn Fn(usize) -> bool| {
-                    let mut best = f64::MAX;
-                    for _ in 0..5 {
-                        let t = std::time::Instant::now();
-                        for i in 0..count {
-                            assert!(f(at(i)));
-                        }
-                        best = best.min(t.elapsed().as_secs_f64());
-                    }
-                    (best * 1e6 / count as f64, count as f64 * piece as f64 / best / 1e9)
-                };
-                // SAFETY: inside the buffers.
-                let kernel = time(&|o| unsafe {
-                    let mut done = 0;
-                    ReadProcessMemory(GetCurrentProcess(), from.0.add(o).cast(), to.add(o).cast(), piece, &mut done) != 0
-                });
-                // SAFETY: as above.
-                let here = time(&|o| unsafe { copy(to.add(o), from.0.add(o), piece) });
-                // SAFETY: as above.
-                let std_copy = time(&|o| unsafe {
-                    std::ptr::copy_nonoverlapping(from.0.add(o), to.add(o), piece);
-                    true
-                });
-                println!(
-                    "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), rep movsb {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s)",
-                    kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1
-                );
             }
         }
     }
@@ -872,5 +921,82 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Whether the page at `at` is a guard page.
+    fn guarded(at: usize) -> bool {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+        info.Protect & PAGE_GUARD != 0
+    }
+
+    /// A guard page in the source fails the copy, and stays a guard page: the
+    /// fault that reported it cleared the flag, so it is set again.
+    #[test]
+    fn a_guard_page_fails_the_copy_and_stays_a_guard_page() {
+        assert!(on());
+        let (a, mut to) = (Pages::new(2 << 12), vec![0u8; 2 << 12]);
+        let mut old = 0;
+        // SAFETY: pages of our allocation; the second is made a guard page.
+        unsafe {
+            assert_ne!(
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old),
+                0
+            );
+            assert!(!copy(to.as_mut_ptr(), a.0, 8192));
+        }
+        assert!(guarded(a.0.addr() + 4096), "the guard flag was consumed");
+    }
+
+    /// Two pages, the second a guard page.
+    fn guard_second_page() -> Pages {
+        let pages = Pages::new(2 << 12);
+        let mut old = 0;
+        // SAFETY: the second page of our allocation.
+        unsafe {
+            assert_ne!(
+                VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old),
+                0
+            );
+        }
+        pages
+    }
+
+    /// A copy into a guard page fails, and the page stays a guard page.
+    #[test]
+    fn a_guard_page_in_the_destination_fails_a_copy_and_stays_guarded() {
+        assert!(on());
+        let pages = guard_second_page();
+        let at = pages.0.addr() + 4096;
+        let src = vec![0x5Au8; 4096];
+        // SAFETY: the destination is a guard page of our allocation; the source is ours.
+        assert!(!unsafe { copy(at as *mut u8, src.as_ptr(), 4096) });
+        assert!(guarded(at), "the copy's fault cleared the guard flag");
+    }
+
+    /// A put into a guard page fails, and the page stays a guard page.
+    #[test]
+    fn a_guard_page_in_the_destination_fails_a_put_and_stays_guarded() {
+        assert!(on());
+        let pages = guard_second_page();
+        let at = pages.0.addr() + 4096;
+        let (was, now) = (vec![0u8; 4096], vec![0x5Au8; 4096]);
+        // SAFETY: as above; every dword differs, so every block is written.
+        assert!(!unsafe { put_changed(at as *mut u8, &was, &now) });
+        assert!(guarded(at), "the put's fault cleared the guard flag");
+    }
+
+    /// A merge into a guard page fails, and the page stays a guard page.
+    #[test]
+    fn a_guard_page_in_the_destination_fails_a_merge_and_stays_guarded() {
+        assert!(on());
+        let pages = guard_second_page();
+        let at = pages.0.addr() + 4096;
+        let (now, mut held) = (vec![0x5Au8; 4096], vec![0u8; 4096]);
+        // SAFETY: as above; `now` and `held` are ours and do not overlap.
+        let merged = unsafe { merge(at as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
+        assert!(!merged.there);
+        assert!(guarded(at), "the merge's fault cleared the guard flag");
     }
 }

@@ -1,105 +1,356 @@
-# usage: scripts\bench.ps1 -Label <name> [-Seconds3D 120] [-Console series-s|series-x] [-More @{VICTORY_X='1'}] [-MaxMinutes 12] [-FsrX] [-Hooks]
-# A repeatable measurement on this PC: the title starts with the settings of scripts\settings.ps1 (plus -More), the
-# opening movie plays the same scene each time, and once the world is drawn (1,000 draws a frame or more) the frame
-# rate is measured for -Seconds3D seconds; then the title is ended. Prints one line and adds it to
-# work\boot\bench_results.csv: time to the first 3D frame, average / median / lowest fps in 3D, draws, dropped draws,
-# peak private memory, lowest free RAM, and how it ended. Refuses to start unless check_blocked.ps1 says BLOQUE.
+﻿<#
+.SYNOPSIS
+    Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
+
+.DESCRIPTION
+    Wraps scripts\play.ps1 without modifying its settings (keeping launcher/script sync green).
+
+    Modes:
+      1. Bookmark mode (-Bookmark):
+         Launches the game with VICTORY_BENCH_COORDS=1 (-SkipIntro, -Log).
+         Walk/drive to heavy areas and press F9 to save [[spot]] entries to
+         %LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml.
+
+      2. Automated benchmark mode (default):
+         Launches the game uncapped (VICTORY_FRAME_INTERVAL_MS=0) with
+         VICTORY_BENCH=<Config> (defaults to %LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml
+         if present, otherwise builtin:cruise). Auto-presses through menus, waits
+         for the post-load world intro, frees the player from vehicles/leaning,
+         locks time/weather, and for each saved spot measures BOTH idle AND a
+         67 mph noclip streaming cruise in one run — then exits cleanly and prints
+         a per-spot performance summary table from the log.
+
+      3. Log-only analysis (-ParseLog <path>):
+         Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
+         markers and prints the per-spot summary table without launching the game.
+
+.EXAMPLE
+    # Bookmark heavy scenes interactively (aim down the street you want to fly and press F9):
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Bookmark
+
+.EXAMPLE
+    # Run the full automated idle + noclip cruise benchmark across all saved spots:
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe
+
+.EXAMPLE
+    # Run a custom TOML benchmark script with diag build and surgical recomp level 2:
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Config C:\path\to\spots.toml -Build diag -Recomp 2
+
+.EXAMPLE
+    # List detected GPUs:
+    scripts\bench.ps1 -ListGpus
+
+.EXAMPLE
+    # Run benchmark on a specific GPU (name substring or DXGI index) with per-shader GPU timing:
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Gpu nvidia -GpuTiming
+
+.EXAMPLE
+    # Parse the latest log without running the game:
+    scripts\bench.ps1 -ParseLog
+#>
 param(
-    [Parameter(Mandatory)][string]$Label,
-    [int]$Seconds3D = 120,
-    [string]$Console = 'series-s',
-    [hashtable]$More = @{},
-    [int]$MaxMinutes = 12,
-    [switch]$FsrX,
-    [switch]$Hooks,
-    [switch]$SkipList,
-    [ValidateSet('Normal', 'AboveNormal', 'High')][string]$Priority = 'Normal',
-    [string]$Exe = '',
-    [string]$GameDir = '',
-    [string]$Victory = '',
-    [string]$Work = '')
-$here = Split-Path -Parent $MyInvocation.MyCommand.Path
-. (Join-Path $here 'paths.ps1')
-$paths = Resolve-HalyardPaths -Exe $Exe -GameDir $GameDir -Victory $Victory -Work $Work
-$Exe = $paths.Exe; $GameDir = $paths.GameDir; $Victory = $paths.Victory; $Work = $paths.Work
-& (Join-Path $here 'check_blocked.ps1') $Victory | Out-Null
-if ($LASTEXITCODE -ne 0) { "NOT RUN: $Victory is not blocked in both directions."; exit 3 }
-. (Join-Path $here 'settings.ps1')
-# A pressed by itself for the first 130 s (every 4 s, without the focus): the profile screen sometimes asks for it,
-# and the world comes after that.
-if (-not $More.ContainsKey('VICTORY_AUTO_A')) { $More['VICTORY_AUTO_A'] = '130' }
-Set-HalyardSettings -GameDir $GameDir -Work $Work -FsrX:$FsrX -Hooks:$Hooks -SkipList:$SkipList -More $More
-$logs = Join-Path $Work 'boot'
-$stamp = Get-Date -Format 'MMdd_HHmmss'
-$err = Join-Path $logs "bench_${Label}_${stamp}_stderr.log"
-$p = Start-Process -FilePath $Victory -ArgumentList (ConvertTo-HalyardArgs @('run', '--console', $Console, $Exe, '--execute')) -WorkingDirectory $Work `
-    -RedirectStandardError $err -RedirectStandardOutput (Join-Path $logs "bench_${Label}_${stamp}_stdout.log") -PassThru -NoNewWindow
-if ($Priority -ne 'Normal') { try { $p.PriorityClass = $Priority } catch { "priority not set: $_" } }
-$started = Get-Date
-$peak = [long]0; $minFree = [double]::MaxValue; $t3d = $null; $end = 'time limit'
-$shots = New-Object System.Collections.Generic.HashSet[int]
-$rx = 'host: ([0-9.]+) fps, ([0-9.]+) ms/frame.*?, ([0-9]+) draws/frame, dropped ([0-9]+)'
-# The log's lines carry colour codes: taken out before reading them.
-$ansi = [string][char]27 + '\[[0-9;]*m'
-while ($true) {
-    Start-Sleep 2
-    $p.Refresh()
-    if ($p.HasExited) { $end = 'exited'; break }
-    $peak = [math]::Max([long]$peak, [long]$p.PrivateMemorySize64)
-    $free = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1KB
-    $minFree = [math]::Min($minFree, $free)
-    if (-not $t3d) {
-        $tail = Get-Content -LiteralPath $err -Tail 300 -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace $ansi, '' }
-        $last = $tail | Select-String -Pattern $rx | Select-Object -Last 1
-        if ($last -and [int]$last.Matches[0].Groups[3].Value -ge 1000) { $t3d = Get-Date }
-    } else {
-        # Two captures at the same moments of the scene in every run, to compare pictures.
-        $in = ((Get-Date) - $t3d).TotalSeconds
-        foreach ($at in 45, 90) {
-            if ($in -ge $at -and -not $shots.Contains($at)) {
-                [void]$shots.Add($at)
-                & (Join-Path $here 'capture_window.ps1') -GamePid $p.Id -Out (Join-Path $Work "frames\bench\${Label}_${stamp}_${at}s.png") | Out-Null
+    [string]$Exe,
+    [string]$Config,
+    [switch]$Bookmark,
+    [switch]$ParseLog,
+    [string]$LogPath,
+    [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [string]$Recomp = '2',
+    [Alias('Adapter')][string]$Gpu,
+    [switch]$ListGpus,
+    [switch]$GpuTiming,
+    [switch]$Nvidia,
+    [switch]$NoNvidia,
+    [switch]$RayTracing,
+    [switch]$Safe,
+    [switch]$Report,
+    [switch]$Unmute,
+    [hashtable]$More = @{}
+)
+
+$ErrorActionPreference = 'Stop'
+$logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
+$defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
+
+function Parse-BenchLog {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) {
+        Write-Host "Log file not found: $Path" -ForegroundColor Red
+        return
+    }
+    $lines = Get-Content -Path $Path
+    $spots = [System.Collections.Generic.List[object]]::new()
+    $cur = $null
+
+    foreach ($line in $lines) {
+        if ($line -match 'BENCH_SPOT_START.*spot=(\S+)' -or $line -match 'spot=(\S+).*BENCH_SPOT_START') {
+            $cur = [PSCustomObject]@{
+                Spot        = $Matches[1].Trim('"')
+                AvgFpsEnd   = $null
+                P1Low       = $null
+                P95Ms       = $null
+                P99Ms       = $null
+                MaxMs       = $null
+                Gt50        = $null
+                Gt100       = $null
+                DurationS   = $null
+                Frames      = $null
+                Fps         = [System.Collections.Generic.List[double]]::new()
+                FrameMs     = [System.Collections.Generic.List[double]]::new()
+                PrepMs      = [System.Collections.Generic.List[double]]::new()
+                ThinStallMs = [System.Collections.Generic.List[double]]::new()
+                WatchMs     = [System.Collections.Generic.List[double]]::new()
+                RefreshMs   = [System.Collections.Generic.List[double]]::new()
+                Draws       = [System.Collections.Generic.List[double]]::new()
+            }
+            continue
+        }
+        if ($null -eq $cur) { continue }
+
+        if ($line -match 'BENCH_SPOT_END') {
+            if ($line -match 'elapsed_s=([0-9.]+)') { $cur.DurationS = [double]$Matches[1] }
+            if ($line -match 'frames=([0-9]+)') { $cur.Frames = [int]$Matches[1] }
+            if ($line -match 'avg_fps=([0-9.]+)') { $cur.AvgFpsEnd = [double]$Matches[1] }
+            if ($line -match 'p1_low=([0-9.]+)') { $cur.P1Low = [double]$Matches[1] }
+            if ($line -match 'p95_ms=([0-9.]+)') { $cur.P95Ms = [double]$Matches[1] }
+            if ($line -match 'p99_ms=([0-9.]+)') { $cur.P99Ms = [double]$Matches[1] }
+            if ($line -match 'max_ms=([0-9.]+)') { $cur.MaxMs = [double]$Matches[1] }
+            if ($line -match 'gt50=([0-9]+)') { $cur.Gt50 = [int]$Matches[1] }
+            if ($line -match 'gt100=([0-9]+)') { $cur.Gt100 = [int]$Matches[1] }
+            $spots.Add($cur)
+            $cur = $null
+            continue
+        }
+
+        if ($line -match '([0-9.]+)\s+fps\s+\|\s+([0-9.]+)ms\s+\(prep\s+([0-9.]+)ms.*draws=([0-9]+)') {
+            $cur.Fps.Add([double]$Matches[1])
+            $cur.FrameMs.Add([double]$Matches[2])
+            $cur.PrepMs.Add([double]$Matches[3])
+            $cur.Draws.Add([double]$Matches[4])
+        }
+        if ($line -match '([0-9.]+)\s+ms at lists not yet translated \(VICTORY_THIN\)') {
+            $cur.ThinStallMs.Add([double]$Matches[1])
+        }
+        if ($line -match 'preparing per frame, the submitting thread:\s+([0-9.]+)\s+ms asking the write watch') {
+            $cur.WatchMs.Add([double]$Matches[1])
+        }
+        if ($line -match 'refreshes\s+([0-9.]+)\s+in\s+[0-9]+\s+flushes') {
+            $cur.RefreshMs.Add([double]$Matches[1])
+        }
+    }
+
+    if ($spots.Count -eq 0) {
+        Write-Host "No BENCH_SPOT_START / BENCH_SPOT_END markers found in $Path" -ForegroundColor Yellow
+        return
+    }
+
+    $avg = {
+        param($list)
+        if ($list.Count -eq 0) { return '-' }
+        return ('{0:N1}' -f (($list | Measure-Object -Average).Average))
+    }
+
+    Write-Host ""
+    Write-Host "Benchmark summary: $Path" -ForegroundColor Cyan
+    $rows = foreach ($s in $spots) {
+        [PSCustomObject]@{
+            Spot        = $s.Spot
+            Sec         = if ($null -ne $s.DurationS) { '{0:N1}' -f $s.DurationS } else { '-' }
+            AvgFPS      = if ($null -ne $s.AvgFpsEnd) { '{0:N1}' -f $s.AvgFpsEnd } else { & $avg $s.Fps }
+            P1Low       = if ($null -ne $s.P1Low) { '{0:N1}' -f $s.P1Low } else { '-' }
+            FrameMs     = & $avg $s.FrameMs
+            P95Ms       = if ($null -ne $s.P95Ms) { '{0:N1}' -f $s.P95Ms } else { '-' }
+            P99Ms       = if ($null -ne $s.P99Ms) { '{0:N1}' -f $s.P99Ms } else { '-' }
+            MaxMs       = if ($null -ne $s.MaxMs) { '{0:N1}' -f $s.MaxMs } else { '-' }
+            Gt50        = if ($null -ne $s.Gt50) { $s.Gt50 } else { '-' }
+            PrepMs      = & $avg $s.PrepMs
+            ThinStallMs = & $avg $s.ThinStallMs
+            Draws       = if ($s.Draws.Count -gt 0) { '{0:N0}' -f (($s.Draws | Measure-Object -Average).Average) } else { '-' }
+        }
+    }
+    $rows | Format-Table -AutoSize
+
+    if ($Report) {
+        # A machine-readable scorecard and a zip of it with the log, for
+        # attaching to a PR or a bug report.
+        $stats = {
+            param($list)
+            if ($list.Count -eq 0) { return $null }
+            $sorted = @($list | Sort-Object)
+            [PSCustomObject]@{
+                count = $list.Count
+                avg   = [Math]::Round(($list | Measure-Object -Average).Average, 2)
+                min   = [Math]::Round($sorted[0], 2)
+                max   = [Math]::Round($sorted[-1], 2)
+                p95   = [Math]::Round($sorted[[Math]::Min($sorted.Count - 1, [Math]::Floor($sorted.Count * 0.95))], 2)
             }
         }
-        if ($in -ge $Seconds3D) { $end = 'measured'; break }
+        $reportSpots = foreach ($s in $spots) {
+            [PSCustomObject]@{
+                spot     = $s.Spot
+                seconds  = $s.DurationS
+                frames   = $s.Frames
+                avg_fps  = $s.AvgFpsEnd
+                fps      = & $stats $s.Fps
+                frame_ms = & $stats $s.FrameMs
+                prep_ms  = & $stats $s.PrepMs
+                draws    = & $stats $s.Draws
+            }
+        }
+        $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'Microsoft Basic' } | Select-Object -First 1)
+        $report = [PSCustomObject]@{
+            generated = (Get-Date).ToString('o')
+            log       = (Resolve-Path -LiteralPath $Path).Path
+            gpu       = if ($gpu) { $gpu.Name } else { $null }
+            driver    = if ($gpu) { $gpu.DriverVersion } else { $null }
+            spots     = @($reportSpots)
+        }
+        $json = [System.IO.Path]::ChangeExtension($Path, '.scorecard.json')
+        $zip = [System.IO.Path]::ChangeExtension($Path, '.scorecard.zip')
+        $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $json -Encoding utf8
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+        Compress-Archive -LiteralPath $json, $Path -DestinationPath $zip
+        Write-Host "Scorecard: $json" -ForegroundColor Green
+        Write-Host "Report zip: $zip" -ForegroundColor Green
     }
-    if (((Get-Date) - $started).TotalMinutes -ge $MaxMinutes) { break }
 }
-if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 3 }
-# The frame lines, with the log's own clock.
-$clean = Get-Content -LiteralPath $err | ForEach-Object { $_ -replace $ansi, '' }
-$lines = $clean | Select-String -Pattern "^([0-9-]+T[0-9:.]+)Z.*$rx" | ForEach-Object {
-    $g = $_.Matches[0].Groups
-    [pscustomobject]@{ At = [datetime]$g[1].Value; Fps = [double]$g[2].Value; Draws = [int]$g[4].Value; Dropped = [int]$g[5].Value }
+
+if ($ListGpus) {
+    $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+    if ($gpus.Count -eq 0) {
+        Write-Host "No GPUs reported by Win32_VideoController." -ForegroundColor Yellow
+    } else {
+        Write-Host "Detected GPUs (pass a name substring like 'nvidia', '4070', 'amd', '9070', or a DXGI index to -Gpu):" -ForegroundColor Cyan
+        $i = 0
+        $rows = foreach ($g in $gpus) {
+            $vendor = if ($g.PNPDeviceID -match 'VEN_10DE') { 'NVIDIA' }
+                      elseif ($g.PNPDeviceID -match 'VEN_1002') { 'AMD' }
+                      elseif ($g.PNPDeviceID -match 'VEN_8086') { 'Intel' }
+                      else { 'Other' }
+            [PSCustomObject]@{
+                Index  = $i++
+                Vendor = $vendor
+                Name   = $g.Name
+                Driver = $g.DriverVersion
+            }
+        }
+        $rows | Format-Table -AutoSize
+    }
+    exit 0
 }
-$first = ($lines | Select-Object -First 1).At
-$world = $lines | Where-Object { $_.Draws -ge 1000 } | Select-Object -First 1
-$toWorld = if ($world -and $first) { [int]($world.At - $first).TotalSeconds } else { -1 }
-$in3d = if ($world) { $lines | Where-Object { $_.At -ge $world.At -and $_.At -le $world.At.AddSeconds($Seconds3D) } } else { @() }
-$fps = @($in3d | ForEach-Object { $_.Fps } | Sort-Object)
-$avg = if ($fps.Count) { ($fps | Measure-Object -Average).Average } else { 0 }
-$med = if ($fps.Count) { $fps[[int]($fps.Count / 2)] } else { 0 }
-$low = if ($fps.Count) { $fps[0] } else { 0 }
-# (29/11) The drops: the frame rate 10 % of the samples are under, the share of samples under 15 fps, and the
-# average of the first 30 s in 3D (the world still loading around the player).
-$p10 = if ($fps.Count) { $fps[[int][math]::Floor($fps.Count / 10)] } else { 0 }
-$under15 = if ($fps.Count) { [math]::Round(100 * @($fps | Where-Object { $_ -lt 15 }).Count / $fps.Count) } else { 0 }
-$first30 = @($in3d | Where-Object { $_.At -le $world.At.AddSeconds(30) } | ForEach-Object { $_.Fps })
-$load30 = if ($first30.Count) { [math]::Round(($first30 | Measure-Object -Average).Average, 1) } else { 0 }
-$draws = if ($in3d.Count) { [int](($in3d | Measure-Object Draws -Average).Average) } else { 0 }
-$dropped = if ($in3d.Count) { [int](($in3d | Measure-Object Dropped -Average).Average) } else { 0 }
-$fail = $clean | Select-String -Pattern 'host GPU failure|unhandled exception|E_OUTOFMEMORY|0x8007000E' | Select-Object -First 1
-if ($fail -and $end -ne 'measured') { $end = 'crash' }
-$row = [pscustomobject]@{
-    Label = $Label; Stamp = $stamp; ToWorld_s = $toWorld; Avg = [math]::Round($avg, 1); Median = $med; Lowest = $low
-    Draws = $draws; Dropped = $dropped; PeakPrivate_GB = [math]::Round($peak / 1GB, 1)
-    MinFreeRAM_GB = [math]::Round($minFree / 1GB, 1); End = $end; Settings = ((@("v26 console=$Console fsrx=$FsrX hooks=$Hooks skiplist=$SkipList") + @($More.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })) -join ' ')
+
+if ($ParseLog -or $LogPath) {
+    if (-not $LogPath) {
+        $latest = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $latest) {
+            Write-Host "No play-*.log files found under $logsDir" -ForegroundColor Red
+            exit 1
+        }
+        $LogPath = $latest.FullName
+    }
+    Parse-BenchLog -Path $LogPath
+    exit 0
 }
-$csv = Join-Path $logs 'bench_results.csv'
-$row | Export-Csv -LiteralPath $csv -Append -NoTypeInformation -Encoding utf8
-# The drops in a file of their own (the columns of bench_results.csv stay as they were).
-[pscustomobject]@{ Label = $Label; Stamp = $stamp; Avg = $row.Avg; Median = $med; P10 = $p10; Under15_pct = $under15; Load30 = $load30; End = $end } |
-    Export-Csv -LiteralPath (Join-Path $logs 'bench_drops.csv') -Append -NoTypeInformation -Encoding utf8
-"{0}: monde 3D apres {1} s | {2} i/s en moyenne (mediane {3}, mini {4}, 10 % sous {10}, {11} % du temps sous 15, 30 premieres s {12}) | {5} objets, {6} perdus | memoire max {7} Go, RAM libre mini {8} Go | {9}" -f `
-    $Label, $toWorld, $row.Avg, $med, $low, $draws, $dropped, $row.PeakPrivate_GB, $row.MinFreeRAM_GB, $end, $p10, $under15, $load30
-if ($fail) { "  " + $fail.Line.Substring(0, [math]::Min(220, $fail.Line.Length)) }
+
+if (-not $Exe) {
+    Write-Host "-Exe <path to game_scarlett_master.exe> is required (or pass -ParseLog)." -ForegroundColor Red
+    exit 1
+}
+
+$playScript = Join-Path $PSScriptRoot 'play.ps1'
+$envOverrides = @{}
+foreach ($k in $More.Keys) { $envOverrides[$k] = $More[$k] }
+if ($Recomp -and -not $envOverrides.ContainsKey('VICTORY_RECOMP')) {
+    $envOverrides['VICTORY_RECOMP'] = $Recomp
+}
+if (-not $Unmute -and -not $Bookmark -and -not $envOverrides.ContainsKey('VICTORY_MUTE')) {
+    $envOverrides['VICTORY_MUTE'] = '1'
+}
+
+$beforeLogs = @(Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+
+if ($Bookmark) {
+    $envOverrides['VICTORY_BENCH_COORDS'] = '1'
+    Write-Host "Bookmark mode: walk/drive to benchmark spots and press F9." -ForegroundColor Green
+    Write-Host "Bookmarks append to: $defaultBookmarks" -ForegroundColor Green
+} else {
+    if (-not $Config) {
+        if (Test-Path $defaultBookmarks) {
+            $Config = $defaultBookmarks
+            Write-Host "Using saved bookmarks (idle + noclip cruise per spot): $Config" -ForegroundColor Green
+        } else {
+            $Config = 'builtin:cruise'
+            Write-Host "No saved bookmarks at $defaultBookmarks; running builtin:cruise (use -Bookmark + F9 to save heavy spots)." -ForegroundColor Yellow
+        }
+    }
+    $envOverrides['VICTORY_BENCH'] = $Config
+    if (-not $envOverrides.ContainsKey('VICTORY_FRAME_INTERVAL_MS')) {
+        $envOverrides['VICTORY_FRAME_INTERVAL_MS'] = '0'
+    }
+    if ($Build -eq 'diag' -and -not $envOverrides.ContainsKey('VICTORY_STATS_LOG')) {
+        $envOverrides['VICTORY_STATS_LOG'] = '1'
+    }
+}
+
+if ($GpuTiming) {
+    if ($Build -ne 'diag') {
+        Write-Host "Note: -GpuTiming requires the 'diag' build; switching -Build to diag." -ForegroundColor Yellow
+        $Build = 'diag'
+    }
+    $envOverrides['VICTORY_GPU_TIMING'] = '1'
+    $envOverrides['VICTORY_D3D12_DRED'] = '1'
+    Write-Host "GPU timing enabled (VICTORY_GPU_TIMING=1, VICTORY_D3D12_DRED=1): per-shader & per-list card times will be logged." -ForegroundColor Cyan
+}
+
+$playArgs = @{
+    Exe       = $Exe
+    Build     = $Build
+    SkipIntro = $true
+    Log       = $true
+    More      = $envOverrides
+}
+if ($RayTracing) { $playArgs['RayTracing'] = $true }
+if ($Safe) { $playArgs['Safe'] = $true }
+if ($Nvidia) { $playArgs['Nvidia'] = $true }
+if ($NoNvidia) { $playArgs['NoNvidia'] = $true }
+
+$prevAdapter = $env:VICTORY_D3D12_ADAPTER
+$hadPrevAdapter = Test-Path Env:VICTORY_D3D12_ADAPTER
+if ($Gpu) {
+    $want = $Gpu.Trim()
+    # Model numbers like '4070' or '9070' are all-digits, which older builds parse as a DXGI index.
+    # Resolve any non-index filter (or numeric value >= 16) to the matched adapter's full name.
+    $isSmallIndex = ($want -match '^\d+$') -and ([uint64]$want -lt 16)
+    if (-not $isSmallIndex) {
+        $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+        $hit = $gpus | Where-Object { $_.Name -like "*$want*" } | Select-Object -First 1
+        if ($hit) {
+            $want = $hit.Name
+        }
+    }
+    $env:VICTORY_D3D12_ADAPTER = $want
+    Write-Host "Selected GPU: VICTORY_D3D12_ADAPTER=$($env:VICTORY_D3D12_ADAPTER)" -ForegroundColor Cyan
+}
+
+try {
+    & $playScript @playArgs
+} finally {
+    if ($Gpu) {
+        if ($hadPrevAdapter) {
+            $env:VICTORY_D3D12_ADAPTER = $prevAdapter
+        } else {
+            Remove-Item Env:VICTORY_D3D12_ADAPTER -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if (-not $Bookmark) {
+    $after = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
+        Where-Object { $beforeLogs -notcontains $_.FullName } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($after) {
+        Parse-BenchLog -Path $after.FullName
+    }
+}

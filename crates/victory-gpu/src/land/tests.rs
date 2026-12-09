@@ -148,6 +148,7 @@ fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
 /// out, wherever it begins and ends.
 #[test]
 fn a_piece_lands_what_the_card_wrote_in_its_parts() {
+    let _one = crate::watch::one_test_at_a_time();
     assert!(crate::safecopy::on());
     let title = Title::new(2 * BLOCK);
     let mut random = Random(5);
@@ -196,11 +197,9 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         notes.flush();
         let mut expect_held = base.clone();
         let mut expect = there.clone();
-        // (`KLBF_TITLE_WINS`: where the title wrote too, its byte stays.)
-        let wins = crate::safecopy::title_wins();
         for &(a, b) in &parts {
             for i in a..b {
-                if now[i] != base[i] && !(wins && there[i] != base[i]) {
+                if now[i] != base[i] {
                     expect[i] = now[i];
                     expect_held[i] = now[i];
                 }
@@ -220,6 +219,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 /// takes the card's bytes (`take`) or not.
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
+    let _one = crate::watch::one_test_at_a_time();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
@@ -259,6 +259,7 @@ fn a_piece_waits_for_a_change_of_mapping() {
 /// last of it (no note is lost).
 #[test]
 fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
+    let _one = crate::watch::one_test_at_a_time();
     assert!(crate::safecopy::on());
     const BLOCKS: usize = 24;
     const LEN: usize = BLOCKS * BLOCK;
@@ -355,118 +356,14 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
     assert!(copy.0 == title.bytes(), "a write was not told to the copy");
 }
 
-/// What a frame's landing costs (ignored: a measurement): 1,536 pieces of
-/// 64 KiB, 96 MB, of a 174 MB heap of view memory in 15 landings, each block
-/// guarded by a refresh before it; three quarters of the pages of a piece
-/// with new bytes, every dword of them. As before, and here on one thread
-/// and more, through the title's address and through a view of ours.
 #[test]
-#[ignore]
-fn what_landing_costs() {
-    assert!(crate::safecopy::on());
-    const HEAP: usize = 2784 * BLOCK;
-    const COUNT: usize = 1536;
-    let title = Title::new(HEAP);
-    let mut held = vec![0u8; HEAP];
-    let mut card = vec![0u8; COUNT * BLOCK];
-    let busy = AtomicBool::new(true);
-    // The pieces: runs of eight blocks, scattered.
-    let pieces: Vec<usize> = (0..COUNT).map(|i| (i / 8 * 1021 % (HEAP / BLOCK / 8)) * 8 + i % 8).collect();
-    std::thread::scope(|s| {
-        // Other threads of the process at work (what a protection change
-        // has to reach).
-        for _ in 0..6 {
-            s.spawn(|| {
-                let mut v = vec![0u64; 1 << 14];
-                while busy.load(Ordering::Relaxed) {
-                    for (i, x) in v.iter_mut().enumerate() {
-                        *x = x.wrapping_mul(31).wrapping_add(i as u64);
-                    }
-                }
-            });
-        }
-        let mut round = 0u32;
-        // `guarded`: 2 as a refresh leaves them, 1 opened again before (that
-        // is timed beside), 0 not at all, as they were after the last.
-        let mut frame = |label: &str, dense: bool, guarded: u8, land: &dyn Fn(&[(usize, usize, usize)])| {
-            let mut best = f64::MAX;
-            let (mut guards, mut opening) = (f64::MAX, f64::MAX);
-            for _ in 0..5 {
-                round += 1;
-                for (k, &block) in pieces.iter().enumerate() {
-                    for page in 0..16 {
-                        if page % 4 == 3 {
-                            continue;
-                        }
-                        let from = k * BLOCK + page * PAGE;
-                        let step = if dense { 4 } else { 64 };
-                        // (The rest as held.)
-                        let old = block * BLOCK + page * PAGE;
-                        card[from..from + PAGE].copy_from_slice(&held[old..old + PAGE]);
-                        for b in card[from..from + PAGE].chunks_exact_mut(step) {
-                            b[..4].copy_from_slice(&round.wrapping_mul(0x0101_0101).to_le_bytes());
-                        }
-                    }
-                    let (a, b) = (k * BLOCK + 12 * PAGE, block * BLOCK + 12 * PAGE);
-                    for page in [3usize, 7, 11, 15] {
-                        let (a, b) = (a - 12 * PAGE + page * PAGE, b - 12 * PAGE + page * PAGE);
-                        card[a..a + PAGE].copy_from_slice(&held[b..b + PAGE]);
-                    }
-                }
-                let t = std::time::Instant::now();
-                if guarded > 0 {
-                    assert!(crate::watch::writes(title.at, title.at + HEAP, true).is_some());
-                }
-                guards = guards.min(t.elapsed().as_secs_f64() * 1e3);
-                let t = std::time::Instant::now();
-                if guarded == 1 {
-                    pieces.iter().for_each(|block| crate::watch::landing(title.at + block * BLOCK, BLOCK));
-                }
-                opening = opening.min(t.elapsed().as_secs_f64() * 1e3);
-                let all: Vec<(usize, usize, usize)> = pieces
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &block)| {
-                        (title.at + block * BLOCK, card.as_ptr() as usize + k * BLOCK, held.as_mut_ptr() as usize + block * BLOCK)
-                    })
-                    .collect();
-                let t = std::time::Instant::now();
-                for landing in all.chunks(COUNT / 15 + 1) {
-                    land(landing);
-                }
-                best = best.min(t.elapsed().as_secs_f64() * 1e3);
-            }
-            println!("{label}: {best:.1} ms a frame to land; the guards before it {guards:.1} ms, opening them {opening:.1} ms");
-        };
-        for dense in [true, false] {
-            println!("{}", if dense { "every dword of three pages in four new" } else { "every sixteenth dword of them new" });
-            let before: &dyn Fn(&[(usize, usize, usize)]) = &|landing| {
-                let mut scratch: Vec<u8> = Vec::new();
-                for &(at, now, held) in landing {
-                    crate::shadow::land_as_before(at, now, held, BLOCK, &mut scratch);
-                }
-            };
-            frame("as before", dense, 2, before);
-            frame("as before, guards opened ahead", dense, 1, before);
-            frame("as before, nothing guarded", dense, 0, before);
-            for threads in [1usize, 2, 3, 4, 5, 6, 8] {
-                let pool = Pool::new("victory-land", threads);
-                for beside in [false, true] {
-                    frame(&format!("{threads} threads, beside {beside}"), dense, 2, &|landing| {
-                        let cut: Vec<(usize, usize)> = landing.iter().map(|p| (p.0, BLOCK)).collect();
-                        let jobs = jobs(&cut);
-                        pool.each(jobs.len(), &|j| {
-                            let mut notes = Notes::default();
-                            for &(at, now, held) in &landing[jobs[j].clone()] {
-                                // SAFETY: each its own bytes.
-                                unsafe { piece_at(at, now as *const u8, held as *mut u8, &[(0, BLOCK)], true, &mut notes, beside, std::ptr::null()) };
-                            }
-                            notes.flush();
-                        });
-                    });
-                }
-            }
-        }
-        busy.store(false, Ordering::Relaxed);
-    });
+fn view_threads_scales_on_high_core_cpus_and_honors_override() {
+    assert_eq!(view_threads(false, None, Some(8)), 4);
+    assert_eq!(view_threads(false, None, Some(12)), 6);
+    assert_eq!(view_threads(false, None, Some(32)), 6);
+    assert_eq!(view_threads(false, None, None), 4);
+    assert_eq!(view_threads(true, None, Some(4)), 6);
+    assert_eq!(view_threads(false, Some("2"), Some(32)), 2);
+    assert_eq!(view_threads(false, Some("99"), Some(32)), 16);
+    assert_eq!(view_threads(true, Some("0"), Some(32)), 1);
 }

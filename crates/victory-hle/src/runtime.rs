@@ -11,7 +11,14 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     crate::image_watch::start(base);
-    victory_gpu::loadmeter::title_image(base);
+    #[cfg(windows)]
+    crate::title_stream::start(base);
+    #[cfg(windows)]
+    crate::title_settings::start(base);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::title_cheats::start(base);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::bench::start(base);
 }
 
 pub fn main_image() -> Option<usize> {
@@ -96,6 +103,10 @@ pub struct Title {
     /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    /// Active save profile's root folder (empty = legacy `storage/../saves`).
+    pub saves_dir: PathBuf,
+    /// Active save profile display name (empty = `"Default"`).
+    pub save_profile: String,
 }
 
 impl Title {
@@ -116,13 +127,27 @@ impl Title {
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
             storage_bytes: storage_mb.unwrap_or(0) << 20,
+            saves_dir: PathBuf::new(),
+            save_profile: String::new(),
         }
     }
 
-    /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
+    /// Root data folder for this title (`<data_dir>/<TitleId:08X>`).
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.storage
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    /// Where game saves live: the active profile's saves folder, or next to
+    /// persistent local storage (`<data_dir>/<TitleId>/saves`) for `"Default"`.
     pub fn saves(&self) -> PathBuf {
-        self.storage.with_file_name("saves")
+        if !self.saves_dir.as_os_str().is_empty() {
+            self.saves_dir.clone()
+        } else {
+            self.storage.with_file_name("saves")
+        }
     }
 }
 
@@ -281,18 +306,54 @@ pub fn use_console_timers() {
 /// `VICTORY_PROCESS_PRIORITY=normal`: as it was started.
 #[cfg(windows)]
 fn ahead_of_other_programs() {
-    use windows_sys::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    };
+    // Opt out of Windows 11 EcoQoS (background CPU throttling) and timer-resolution
+    // throttling so borderless/unfocused moments never throttle the game down to 30-50%.
+    let mut throttle = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: plain process power-throttling opt-out on the current process.
+    let mut power_unthrottled = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw mut throttle).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    } != 0;
+    if !power_unthrottled {
+        throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        power_unthrottled = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw mut throttle).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        } != 0;
+    }
+    // SAFETY: keep system/display active while playing.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
     if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+        tracing::info!(power_unthrottled, "Windows power throttling opt-out applied");
         return;
     }
-    // (`KLBF_PRIORITY=1`, off, after eikkapine/victory-amd) high instead of above normal.
-    let high = std::env::var_os("KLBF_PRIORITY").is_some_and(|v| v == "1");
-    let class = if high { HIGH_PRIORITY_CLASS } else { ABOVE_NORMAL_PRIORITY_CLASS };
     // SAFETY: a plain process setting.
-    let set = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
-    tracing::info!(set, high, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not; KLBF_PRIORITY=1: high)");
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+    tracing::info!(
+        set,
+        power_unthrottled,
+        "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)"
+    );
 }
 
 #[cfg(test)]

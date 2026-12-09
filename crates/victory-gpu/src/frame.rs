@@ -32,8 +32,9 @@ const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
-/// title's (zero: no wait). Read once.
-fn asked() -> Option<Duration> {
+/// title's (zero: no wait). Read once; the overlay's menu changes it after
+/// ([`ours`], [`interval_changed`]).
+pub(crate) fn asked() -> Option<Duration> {
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
@@ -81,9 +82,28 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let interval = asked().unwrap_or(asked_by_title);
+    TITLE_INTERVAL_US.store(asked_by_title.as_micros() as u64, Ordering::Relaxed);
+    let interval = ours().unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, "frame interval");
-    // A new interval starts from now, after the last tick handed out.
+    restart(interval);
+    S_OK
+}
+
+/// The interval the title set last (us; 0: none yet).
+static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+
+/// Our interval in place of the title's, as the menu has it now
+/// (`crate::live::FRAME_INTERVAL_*`, from `VICTORY_FRAME_INTERVAL_MS`).
+fn ours() -> Option<Duration> {
+    if !crate::live::FRAME_INTERVAL_SET.get() {
+        return None;
+    }
+    let ms = f64::from(crate::live::FRAME_INTERVAL_MS.get());
+    (ms.is_finite() && (0.0..=1000.0).contains(&ms)).then(|| Duration::from_nanos((ms * 1e6).round() as u64))
+}
+
+/// A new interval from now, after the last tick handed out.
+fn restart(interval: Duration) {
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
@@ -94,7 +114,34 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
-    S_OK
+}
+
+/// The menu changed our interval: the clock ticks at it (or at the title's
+/// again) from now.
+pub(crate) fn interval_changed() {
+    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => SIXTIETH,
+        us => Duration::from_micros(us),
+    };
+    let interval = ours().unwrap_or(title);
+    tracing::info!(?interval, ?title, "frame interval (the overlay's menu)");
+    restart(interval);
+    // (The title's own rate is 30.)
+    let ms = ours().map_or(1000.0 / 30.0, |d| d.as_secs_f64() * 1000.0);
+    crate::overlay::frame_interval(ms);
+    if crate::live::FRAME_INTERVAL_SET.get() {
+        crate::overlay::save("frame_interval_ms", &format!("{:.3}", crate::live::FRAME_INTERVAL_MS.get()));
+    }
+}
+
+/// The interval the clock ticks at now, and the title's (`None`: not set yet).
+pub(crate) fn intervals() -> (Option<Duration>, Option<Duration>) {
+    let now = clock().as_ref().map(|c| c.interval);
+    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => None,
+        us => Some(Duration::from_micros(us)),
+    };
+    (now, title)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -109,9 +156,7 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
-pub static PRESENTED_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-pub fn current() -> u64 {
+pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -136,7 +181,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: asked().unwrap_or(SIXTIETH),
+        interval: ours().unwrap_or(SIXTIETH),
         first: 0,
     });
     if c.interval.is_zero() {
@@ -155,36 +200,6 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
-/// `KLBF_FPS_CAP=<fps>` (unset: none): `1/fps` at least between two frame starts.
-fn fps_cap() -> Option<Duration> {
-    static CAP: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let fps: f64 = std::env::var("KLBF_FPS_CAP").ok()?.trim().parse().ok()?;
-        (fps > 0.0 && fps <= 1000.0).then(|| Duration::from_secs_f64(1.0 / fps))
-    })
-}
-
-/// (`KLBF_FPS_CAP`) Paces frame starts on the title's own thread, at its origin wait, never
-/// on the submitting thread: each start is at least the cap after the one before, measured
-/// from that start, so a slow frame is not made up for by a burst after it. After
-/// eikkapine/victory-amd (GPL-3.0), rewritten.
-fn pace_start() {
-    let Some(gap) = fps_cap() else { return };
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = last.map(|t| t + gap) {
-        // Sleep to 1.5 ms before, then yield: the system's sleep is coarse.
-        while let Some(left) = at.checked_duration_since(std::time::Instant::now()) {
-            if left > Duration::from_micros(1500) {
-                std::thread::sleep(left - Duration::from_micros(1500));
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-    *last = Some(std::time::Instant::now());
-}
-
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -198,6 +213,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // A change of the title's settings the overlay's menu asked for may be
+    // taken here, on the title's thread (one load while none waits).
+    #[cfg(windows)]
+    crate::overlay::feed::title_thread_point();
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -231,14 +250,12 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
-    if origin && hr == S_OK {
-        pace_start();
-    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        bench_record_frame();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -316,6 +333,7 @@ mod pace {
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
             tracing::info!(
+                target: victory_core::logging::STATS_TARGET,
                 frames = s.n,
                 mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
                 max_ms = format_args!("{:.1}", s.max_ms),
@@ -346,6 +364,38 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+/// Exact per-frame frametime capture for automated benchmarks (zero overhead
+/// when inactive — gated by a single relaxed atomic load).
+static BENCH_SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCH_SAMPLES: Mutex<(Option<Instant>, Vec<f64>)> = Mutex::new((None, Vec::new()));
+
+#[inline]
+fn bench_record_frame() {
+    if !BENCH_SAMPLING.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = Instant::now();
+    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.0.replace(now) {
+        guard.1.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+    }
+}
+
+pub(crate) fn bench_sample_begin() {
+    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = Some(Instant::now());
+    guard.1.clear();
+    guard.1.reserve(2048);
+    BENCH_SAMPLING.store(true, Ordering::Release);
+}
+
+pub(crate) fn bench_sample_end() -> Vec<f64> {
+    BENCH_SAMPLING.store(false, Ordering::Release);
+    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = None;
+    std::mem::take(&mut guard.1)
 }
 
 #[cfg(test)]

@@ -9,9 +9,9 @@ use windows::core::{Interface, Result};
 use super::wire;
 
 /// Lists of our own on a queue, with a fence.
-pub(super) struct Worker {
-    pub(super) device: ID3D12Device,
-    pub(super) queue: ID3D12CommandQueue,
+pub struct Worker {
+    pub device: ID3D12Device,
+    pub queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     event: HANDLE,
     value: u64,
@@ -24,7 +24,7 @@ pub(super) struct Worker {
 unsafe impl Send for Worker {}
 
 impl Worker {
-    pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
+    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
         // SAFETY: plain object creation.
         unsafe {
             Ok(Worker {
@@ -39,7 +39,7 @@ impl Worker {
     }
 
     /// Records a list and sends it; the value [`Worker::wait`] takes.
-    pub(super) fn send(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
+    pub fn send(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
         // SAFETY: lists and allocators of ours whose last run has finished.
         unsafe {
             let done = self.fence.GetCompletedValue();
@@ -74,14 +74,14 @@ impl Worker {
     }
 
     /// Everything sent to the queue so far has run.
-    pub(super) fn idle(&mut self) -> Result<()> {
+    pub fn idle(&mut self) -> Result<()> {
         self.value += 1;
         // SAFETY: our queue and fence.
         unsafe { self.queue.Signal(&self.fence, self.value)? };
         self.wait(self.value)
     }
 
-    pub(super) fn wait(&self, value: u64) -> Result<()> {
+    pub fn wait(&self, value: u64) -> Result<()> {
         // SAFETY: our fence and event.
         unsafe {
             if self.fence.GetCompletedValue() < value {
@@ -93,13 +93,13 @@ impl Worker {
     }
 
     /// Sends and waits.
-    pub(super) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+    pub fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
         let value = self.send(record)?;
         self.wait(value)
     }
 }
 
-pub(super) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -117,7 +117,7 @@ pub(super) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOU
 }
 
 /// A buffer of ours; heap types that are mapped come with their mapping.
-pub(super) fn buffer(
+pub fn buffer(
     device: &ID3D12Device,
     kind: D3D12_HEAP_TYPE,
     size: u64,
@@ -153,7 +153,7 @@ pub(super) fn buffer(
 }
 
 /// Planes of a format (depth and stencil, or a video format's).
-pub(super) fn planes(format: i32) -> u32 {
+pub fn planes(format: i32) -> u32 {
     match format {
         19..=22 | 44..=47 | 103..=106 => 2,
         _ => 1,
@@ -161,7 +161,7 @@ pub(super) fn planes(format: i32) -> u32 {
 }
 
 /// Subresources of a texture (1 for a buffer).
-pub(super) fn subresources(d: &wire::Desc) -> u32 {
+pub fn subresources(d: &wire::Desc) -> u32 {
     if d.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
         return 1;
     }
@@ -175,7 +175,7 @@ pub(super) fn subresources(d: &wire::Desc) -> u32 {
 
 /// The layout of `count` subresources from `first` in a buffer, and its
 /// size.
-pub(super) fn footprints(
+pub fn footprints(
     device: &ID3D12Device,
     desc: &D3D12_RESOURCE_DESC,
     first: u32,
@@ -200,7 +200,7 @@ pub(super) fn footprints(
 }
 
 /// A location naming a subresource; no reference is taken.
-pub(super) fn sub_location(res: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+pub fn sub_location(res: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(res) },
@@ -212,7 +212,7 @@ pub(super) fn sub_location(res: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY
 }
 
 /// A location naming bytes of a buffer; no reference is taken.
-pub(super) fn placed_location(
+pub fn placed_location(
     res: &ID3D12Resource,
     f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> D3D12_TEXTURE_COPY_LOCATION {
@@ -225,7 +225,7 @@ pub(super) fn placed_location(
 }
 
 /// A transition; no reference is taken.
-pub(super) fn transition(
+pub fn transition(
     res: &ID3D12Resource,
     sub: u32,
     before: u32,
@@ -248,7 +248,7 @@ pub(super) fn transition(
 
 /// The barriers that move a texture from `from` (one state, or one for each
 /// subresource) to `to`.
-pub(super) fn moves(
+pub fn moves(
     res: &ID3D12Resource,
     from: &[u32],
     to: &[u32],
@@ -269,7 +269,7 @@ pub(super) fn moves(
     }
 }
 
-pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
+pub fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(d.dimension),
         Alignment: d.alignment,
@@ -287,7 +287,7 @@ pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
     }
 }
 
-pub(super) fn from_desc(d: &D3D12_RESOURCE_DESC) -> wire::Desc {
+pub fn from_desc(d: &D3D12_RESOURCE_DESC) -> wire::Desc {
     wire::Desc {
         dimension: d.Dimension.0,
         alignment: d.Alignment,
@@ -302,7 +302,7 @@ pub(super) fn from_desc(d: &D3D12_RESOURCE_DESC) -> wire::Desc {
     }
 }
 
-pub(super) fn to_props(p: &wire::HeapProps) -> D3D12_HEAP_PROPERTIES {
+pub fn to_props(p: &wire::HeapProps) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE(p.kind),
         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY(p.cpu),
@@ -311,7 +311,7 @@ pub(super) fn to_props(p: &wire::HeapProps) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-pub(super) fn from_props(p: &D3D12_HEAP_PROPERTIES) -> wire::HeapProps {
+pub fn from_props(p: &D3D12_HEAP_PROPERTIES) -> wire::HeapProps {
     wire::HeapProps {
         kind: p.Type.0,
         cpu: p.CPUPageProperty.0,
@@ -321,7 +321,7 @@ pub(super) fn from_props(p: &D3D12_HEAP_PROPERTIES) -> wire::HeapProps {
 
 /// How the CPU sees memory of a heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Seen {
+pub enum Seen {
     /// Not at all: the card's own.
     No,
     /// Cached, read and written.
@@ -332,7 +332,7 @@ pub(super) enum Seen {
     ReadBack,
 }
 
-pub(super) fn seen(p: &wire::HeapProps) -> Seen {
+pub fn seen(p: &wire::HeapProps) -> Seen {
     match D3D12_HEAP_TYPE(p.kind) {
         D3D12_HEAP_TYPE_DEFAULT => Seen::No,
         D3D12_HEAP_TYPE_UPLOAD => Seen::Combined,
@@ -350,7 +350,7 @@ pub(super) fn seen(p: &wire::HeapProps) -> Seen {
 /// 8-bit RGB of a presented texture's rows (and the greatest channel value
 /// of the format, for the signal-to-noise ratio). `None` for formats not
 /// shown.
-pub(super) fn rgb(
+pub fn rgb(
     width: u32,
     height: u32,
     pitch: u32,
@@ -399,7 +399,7 @@ pub(super) fn rgb(
 
 /// Peak signal-to-noise ratio of two pictures of 8-bit channels, in dB
 /// (infinite if equal).
-pub(super) fn psnr(a: &[u8], b: &[u8]) -> f64 {
+pub fn psnr(a: &[u8], b: &[u8]) -> f64 {
     let sum: u64 = a
         .iter()
         .zip(b)
@@ -413,7 +413,7 @@ pub(super) fn psnr(a: &[u8], b: &[u8]) -> f64 {
 }
 
 /// The adapter a device is on: name, vendor and device number.
-pub(super) fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
+pub fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
     use windows::Win32::Graphics::Dxgi::*;
     // SAFETY: plain queries.
     let desc = unsafe {
@@ -432,6 +432,121 @@ pub(super) fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
         }
         Err(_) => ("unknown".into(), 0, 0),
     }
+}
+
+/// What the system's device-removed data says of a lost card: the faulting
+/// address and the allocations there (by the names given with `SetName`),
+/// and each list that did not finish: how far it got and the operations
+/// around the first it had not finished. Without such data (it is on only
+/// when asked for before the device was made), what is missing.
+pub fn removal_data(device: &ID3D12Device) -> String {
+    use std::fmt::Write as _;
+    let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+        return String::new();
+    };
+    let mut text = String::new();
+    let name = |w: windows::core::PCWSTR, a: windows::core::PCSTR| -> String {
+        // SAFETY: the runtime's own strings, null or ended with a zero.
+        unsafe {
+            if !w.is_null() {
+                return w.to_string().unwrap_or_default();
+            }
+            if !a.is_null() {
+                return a.to_string().unwrap_or_default();
+            }
+        }
+        "unnamed".to_owned()
+    };
+    // SAFETY: the outputs are the runtime's, valid while the device lives;
+    // nodes are walked as linked, histories have their counts.
+    unsafe {
+        match dred.GetPageFaultAllocationOutput1() {
+            Ok(fault) if fault.PageFaultVA != 0 => {
+                let _ = write!(text, "; page fault at {:#x}", fault.PageFaultVA);
+                for (what, head) in [
+                    ("inside", fault.pHeadExistingAllocationNode),
+                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
+                ] {
+                    let mut names = Vec::new();
+                    let mut node = head;
+                    while let Some(n) = node.as_ref()
+                        && names.len() < 12
+                    {
+                        names.push(format!(
+                            "{} (type {})",
+                            name(n.ObjectNameW, windows::core::PCSTR(n.ObjectNameA)),
+                            n.AllocationType.0
+                        ));
+                        node = n.pNext;
+                    }
+                    if !names.is_empty() {
+                        let _ = write!(text, "; {what} {names:?}");
+                    }
+                }
+            }
+            Ok(_) => text.push_str("; no page fault"),
+            Err(e) => {
+                let _ = write!(text, "; no page fault data ({e})");
+            }
+        }
+        let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = write!(text, "; no breadcrumbs ({e})");
+                return text;
+            }
+        };
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        let mut lists = 0;
+        while let Some(p) = node.as_ref() {
+            lists += 1;
+            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                let history = std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+                let around: Vec<String> = (done.saturating_sub(3)..(done + 4).min(p.BreadcrumbCount))
+                    .map(|i| {
+                        let mark = if i == done { "*" } else { "" };
+                        format!("{mark}{i}:{}", op_name(history[i as usize]))
+                    })
+                    .collect();
+                let _ = write!(
+                    text,
+                    "; list \"{}\" stopped at {done} of {} ({})",
+                    name(p.pCommandListDebugNameW, windows::core::PCSTR(p.pCommandListDebugNameA)),
+                    p.BreadcrumbCount,
+                    around.join(" ")
+                );
+            }
+            node = p.pNext;
+        }
+        let _ = write!(text, "; {lists} lists had breadcrumbs");
+    }
+    text
+}
+
+/// A breadcrumb operation's name.
+fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op {
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "marker",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED => "draw",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED => "draw indexed",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT => "indirect",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "dispatch",
+        D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION => "copy buffer",
+        D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION => "copy texture",
+        D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE => "copy resource",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE => "resolve",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW => "clear target",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW => "clear uav",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW => "clear depth",
+        D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER => "barrier",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA => "resolve query",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH => "dispatch mesh",
+        D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE => "write immediate",
+        D3D12_AUTO_BREADCRUMB_OP_BARRIER => "enhanced barrier",
+        _ => return format!("op {}", op.0),
+    };
+    name.to_owned()
 }
 
 #[cfg(test)]

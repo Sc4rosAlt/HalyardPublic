@@ -16,8 +16,11 @@ publish = false
 victory-core = { path = "crates/victory-core" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
+victory-recomp = { path = "crates/victory-recomp" }
 victory-hle = { path = "crates/victory-hle" }
 victory-gpu = { path = "crates/victory-gpu" }
+victory-replay = { path = "crates/victory-replay" }
+victory-dxil = { path = "crates/victory-dxil" }
 victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
@@ -43,11 +46,14 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Immediate-mode UI for the in-game overlay and menu (MIT OR Apache-2.0, pure Rust;
+# 0.33 is the newest that builds with the workspace's rust-version 1.88). Only egui:
+# its meshes are drawn by the layer's own D3D12 painter (victory-gpu host/overlay).
+egui = { version = "=0.33.3", default-features = false, features = ["default_fonts"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
-dropping_copy_types = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -58,15 +64,6 @@ needless_range_loop = "allow"
 chunks_exact_to_as_chunks = "allow"
 sliced_string_as_bytes = "allow"
 collapsible_match = "allow"
-# Op-lite's work of 28 Nov (v26.11.5), let through until it is tidied:
-unnecessary_sort_by = "allow"
-large_enum_variant = "allow"
-too_many_arguments = "allow"
-doc_lazy_continuation = "allow"
-wrong_self_convention = "allow"
-missing_transmute_annotations = "allow"
-unusual_byte_groupings = "allow"
-format_in_format_args = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
@@ -81,17 +78,21 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+lto = "thin"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = false
+codegen-units = 16
 
-# The diag build with whole-program optimization, for timing runs: one code-generation unit and
-# fat LTO across crates (`cargo build --profile diagfast -p victory --features diagnostics`).
-# No target-cpu=native.
-[profile.diagfast]
-inherits = "diag"
-lto = "fat"
-codegen-units = 1
+# The profile-guided build (scripts/pgo.ps1): the release settings, under its
+# own name so both stages live in their own folder and the plain release build
+# is never the one measured. The profile itself comes in through RUSTFLAGS
+# (`-Cprofile-use=<merged.profdata>`), which Cargo profiles cannot set: the
+# script adds it for the second build and puts the previous value back.
+[profile.pgo]
+inherits = "release"

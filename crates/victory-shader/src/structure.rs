@@ -13,8 +13,10 @@
 //!
 //! The control-flow graph keeps its shape and must be reducible (DXIL's
 //! only requirement). Helper lanes of a pixel shader count as live: on PC
-//! their side effects are dropped too, and what they compute is only read
-//! through derivatives.
+//! their side effects are dropped too, and what they compute is read through
+//! derivatives and quad operations. A lane a pixel program kills goes on as
+//! such a helper while its quad lives (`s_wqm` of the live mask): the branch
+//! that leaves when no lane is live is not its own bit's to take.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -437,11 +439,6 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
-    /// (foxhound 454ffea, `VICTORY_LOOPS_WAVE`) Those of [`Self::wide`] that each host wave
-    /// decides for itself, from its own lanes ([`structure_wide_host`]): the branches that
-    /// close or leave a loop. Two host waves of one console wave may then go different ways,
-    /// so their blocks are not ones every lane of the console wave runs.
-    pub host_wide: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -460,6 +457,22 @@ impl Structured {
     }
 }
 
+thread_local! {
+    /// Killed lanes of a live quad go on ([`without_live_quads`]).
+    static LIVE_QUADS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// `f` with a pixel program's killed lanes leaving where the wave's other lanes go on in
+/// whole-quad mode (each lane takes the branch "no lane is live" on its own bit), as before
+/// they went on: for a program that goes on to a lane test the lowering cannot make (a
+/// constant lane mask) and translated that way.
+pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
+    let was = LIVE_QUADS.replace(false);
+    let r = f();
+    LIVE_QUADS.set(was);
+    r
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -474,22 +487,8 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
-    structure_wide_host(program, wide, &HashSet::new())
-}
-
-/// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
-/// on its own ([`Structured::host_wide`]). For the branches that close or leave a loop a lane
-/// would otherwise leave when its own bit says so: a host whose lanes do not come together
-/// again behind such a loop (NVIDIA: lanes that left early run on as a wave of their own)
-/// would give the cross-lane code behind it a part of the wave. (foxhound 454ffea)
-pub fn structure_wide_host(
-    program: &Program,
-    wide: &HashSet<usize>,
-    host: &HashSet<usize>,
-) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
-    l.wide = wide.union(host).copied().collect();
-    l.host = host.difference(wide).copied().collect();
+    l.wide = wide.clone();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -551,13 +550,13 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
-    /// See [`Structured::host_wide`].
-    host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// Mask values an `s_wqm` reads: a pixel program's live lanes, whose quads go on.
+    quad_sources: HashSet<Value>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -602,6 +601,7 @@ impl<'a> Lanes<'a> {
         check_reducible(p, &order, &index)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
+        let mut quad_sources = HashSet::new();
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
@@ -612,6 +612,14 @@ impl<'a> Lanes<'a> {
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
                     defs.insert(v, (b, i));
+                }
+                if inst.name().starts_with("s_wqm_b") {
+                    quad_sources.extend(
+                        inst.reads
+                            .iter()
+                            .filter(|r| matches!(r.0, Reg::S(_)))
+                            .map(|r| r.1),
+                    );
                 }
             }
         }
@@ -636,9 +644,9 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
-            host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            quad_sources,
         })
     }
 
@@ -882,7 +890,6 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
-            host_wide: self.host,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -1242,7 +1249,19 @@ impl<'a> Lanes<'a> {
                             self.active.insert(k.0);
                         }
                     }
-                    if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
+                    if let (Some(scc), Some(mut m)) = (inst.write(Reg::Scc), r.scc) {
+                        // A pixel program's live lanes (`s_andn2` of the killed ones), which
+                        // `s_wqm` widens again: a lane whose own bit is clear goes on with its
+                        // quad (a helper that computes what the quad reads, not only
+                        // derivatives), so "no lane is set" is not its own bit's answer.
+                        if let Some((k, _)) = r.dst
+                            && self.quad_sources.contains(&k.0)
+                            && LIVE_QUADS.get()
+                        {
+                            let born = self.born(k.0);
+                            let q = self.b.atom(Atom::Quad(k.0), born);
+                            m = self.b.or(m, q);
+                        }
                         self.scc_lane.insert(scc, m);
                     }
                 }
@@ -1706,6 +1725,44 @@ mod tests {
             .expect("the select");
         let mask = select.write(Reg::S(3)).unwrap();
         assert_eq!(s.masks.get(&mask), Some(&Bool::FALSE));
+    }
+
+    #[test]
+    fn killed_lanes_of_a_live_quad_go_on() {
+        // A pixel program's kill: the live mask loses the killed lanes, the wave leaves
+        // when none is left, else its quads go on in whole-quad mode (the killed lanes as
+        // helpers, whose values quad reads take). Without `s_wqm` a killed lane leaves.
+        for wqm in [true, false] {
+            // s_wqm_b32 s1, s76, or s_mov_b32 s1, s76
+            let widen = if wqm { 0xBE81_094C } else { 0xBE81_034C };
+            let p = build(
+                &[
+                    0xBECC_037E, // s_mov_b32 s76, exec_lo
+                    0x7C28_10F2, // v_cmpx_gt_f32 exec_lo, 1.0, v8
+                    0x8A4C_7E4C, // s_andn2_b32 s76, s76, exec_lo
+                    0xBF84_0003, // s_cbranch_scc0 -> 28
+                    widen,
+                    0xBEFE_0301, // s_mov_b32 exec_lo, s1
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,    // 28
+                ],
+                false,
+            );
+            let s = structure(&p).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!()
+            };
+            let support = s.bools.support(when);
+            let quad = support.iter().any(|a| matches!(a, Atom::Quad(_)));
+            assert_eq!(quad, wqm, "s_wqm {wqm}");
+            // The second try of a program that does not translate so: the lane's own bit.
+            let s = without_live_quads(|| structure(&p)).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else {
+                panic!()
+            };
+            let support = s.bools.support(when);
+            assert!(!support.iter().any(|a| matches!(a, Atom::Quad(_))));
+        }
     }
 
     #[test]

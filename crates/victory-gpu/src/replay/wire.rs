@@ -6,6 +6,10 @@
 pub const VERSION: u32 = 1;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
+/// Debug name of our indirect argument-clamp pipeline (matched by `victory-replay`).
+pub const CLAMP: &str = "victory: argument clamp";
+/// Debug name of our card-memory compare pipeline (matched by `victory-replay`).
+pub const COMPARE: &str = "victory: card compare";
 
 /// Why bytes could not be read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,12 +377,28 @@ wire_enum! {
         31 Indirect { signature: u32, most: u32, args: u32, at: u64, count: u32, count_at: u64 },
         32 WriteImmediate { all: Vec<(Va, u32, i32)> },
         33 DepthBounds { min: f32, max: f32 },
+        /// An enhanced `Barrier` call (`ID3D12GraphicsCommandList7`): its
+        /// global barriers (sync before and after, access before and
+        /// after), and those of buffers and textures.
+        34 Enhanced { globals: Vec<[u32; 4]>, buffers: Vec<BufferBarrier>, textures: Vec<TextureBarrier> },
     }
+}
+
+wire_struct! {
+    /// An enhanced barrier of a buffer: sync and access before and after.
+    BufferBarrier { sync: [u32; 2], access: [u32; 2], res: u32, offset: u64, size: u64 }
+}
+
+wire_struct! {
+    /// An enhanced barrier of a texture: sync, access and layout before and
+    /// after; `subs` is `D3D12_BARRIER_SUBRESOURCE_RANGE` (a first index of
+    /// `0xffffffff` with no levels: all).
+    TextureBarrier { sync: [u32; 2], access: [u32; 2], layout: [u32; 2], res: u32, subs: [u32; 6], flags: u32 }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 33;
+const LAST_CMD: u8 = 34;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -407,6 +427,11 @@ impl Cmd {
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
             )
+    }
+
+    /// Whether it is a barrier call, of either kind.
+    pub fn is_barrier(&self) -> bool {
+        matches!(self, Cmd::Barriers { .. } | Cmd::Enhanced { .. })
     }
 
     /// Whether it runs the pipeline bound.
@@ -453,6 +478,13 @@ wire_enum! {
         1 Placed { heap: u32, offset: u64 },
         /// A swap chain's buffer.
         2 BackBuffer {},
+        /// A reserved resource (`CreateReservedResource`): no memory of its
+        /// own, only tiles of heaps mapped into it. The regions mapped by
+        /// the time the frame was written, in the order `UpdateTileMappings`
+        /// took them, each `[subresource, x, y, z, tiles, use_box, width,
+        /// height, depth, unmapped]`; the replay maps them to heaps of its
+        /// own, so the card reads the same tiles through the same layout.
+        3 Reserved { regions: Vec<[u32; 10]> },
     }
 }
 
@@ -604,7 +636,7 @@ impl Frame {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
     fn there_and_back<T: Wire + PartialEq + std::fmt::Debug>(x: &T) {
@@ -640,7 +672,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn every_command() -> Vec<Cmd> {
+    pub fn every_command() -> Vec<Cmd> {
         let placed = Loc::Placed {
             res: 5,
             offset: 512,
@@ -814,6 +846,24 @@ pub(crate) mod tests {
             Cmd::DepthBounds {
                 min: 0.25,
                 max: 0.75,
+            },
+            Cmd::Enhanced {
+                globals: vec![[0x1, 0x2, 0x8, 0x80]],
+                buffers: vec![BufferBarrier {
+                    sync: [1, 2],
+                    access: [4, 8],
+                    res: 3,
+                    offset: 0,
+                    size: u64::MAX,
+                }],
+                textures: vec![TextureBarrier {
+                    sync: [1, 2],
+                    access: [4, 8],
+                    layout: [3, 1],
+                    res: 7,
+                    subs: [0xffff_ffff, 0, 0, 0, 0, 0],
+                    flags: 1,
+                }],
             },
         ]
     }

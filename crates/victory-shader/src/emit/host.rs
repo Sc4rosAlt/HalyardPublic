@@ -17,6 +17,155 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Active AMD D3D12 shader-intrinsics extension (`IAmdExtD3DShaderIntrinsics`)
+/// keeping hardware BVH4 ray-node intersection (`IntersectBvhNode`) enabled for
+/// the lifetime of its `ID3D12Device`.
+pub struct AmdExtGuard {
+    /// Opcode emitted in the magic UAV atomic phases (`0x22` for `IntersectBvhNode`).
+    pub opcode: u8,
+    /// `CheckSupport` capability code that succeeded (`0x19` for BVH4 on RDNA 2/3).
+    pub support_code: u32,
+    intrinsics: *mut std::ffi::c_void,
+    factory: *mut std::ffi::c_void,
+}
+
+// SAFETY: AMD D3D12 extension COM interfaces are device-scoped and released
+// only on drop; the pointers are never dereferenced concurrently.
+unsafe impl Send for AmdExtGuard {}
+// SAFETY: as above.
+unsafe impl Sync for AmdExtGuard {}
+
+impl Drop for AmdExtGuard {
+    fn drop(&mut self) {
+        // SAFETY: `intrinsics` and `factory` are valid COM `IUnknown*` pointers
+        // obtained from `AmdExtD3DCreateInterface` / `CreateInterface`.
+        unsafe {
+            type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+            let release = |obj: *mut std::ffi::c_void| {
+                if !obj.is_null() {
+                    let vtbl = *(obj as *const *const usize);
+                    let f: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+                    f(obj);
+                }
+            };
+            release(self.intrinsics);
+            release(self.factory);
+        }
+    }
+}
+
+/// Enables AMD's D3D12 `IntersectBvhNode` hardware ray-node intersection shader
+/// intrinsic on `device` via the already-loaded `amdxc64.dll` driver module.
+///
+/// Returns `None` on NVIDIA, Intel, WARP, pre-RDNA 2 AMD GPUs, or drivers
+/// without hardware BVH intrinsic support so callers fall back silently to
+/// software BVH emulation.
+pub fn enable_amd_bvh(device: &ID3D12Device) -> Option<AmdExtGuard> {
+    use windows::core::{GUID, HRESULT};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    // IID_IAmdExtD3DFactory: {014937EC-9288-446F-A9AC-D75A8E3A984F}
+    const IID_FACTORY: GUID = GUID::from_u128(0x0149_37EC_9288_446F_A9AC_D75A_8E3A_984F);
+    // IID_IAmdExtD3DShaderIntrinsics: {BA019D53-CCAB-4CBD-B56A-7230ED4330AD}
+    const IID_INTRINSICS: GUID = GUID::from_u128(0xBA01_9D53_CCAB_4CBD_B56A_7230_ED43_30AD);
+    const SUPPORT_INTERSECT_BVH_NODE: u32 = 0x19;
+    const OPCODE_INTERSECT_BVH_NODE: u8 = 0x22;
+
+    type CreateFactoryFn = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+    type CreateInterfaceFn = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+    type CheckSupportFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> HRESULT;
+    type EnableFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> HRESULT;
+    type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+
+    // SAFETY: queries DXGI/D3D12 feature support on `device`, then resolves
+    // `amdxc64.dll` (already loaded by the AMD D3D12 driver on a verified AMD
+    // hardware RT adapter); all vtable slots follow the AMD AGS / `AmdExtD3D` ABI.
+    unsafe {
+        let desc = adapter_desc(device).ok()?;
+        if desc.VendorId != VENDOR_AMD || software(&desc) {
+            return None;
+        }
+        let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut opts5).cast(),
+                size_of_val(&opts5) as u32,
+            )
+            .is_err()
+            || opts5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_0.0
+        {
+            return None;
+        }
+
+        let hmod = GetModuleHandleA(c"amdxc64.dll".as_ptr().cast());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"AmdExtD3DCreateInterface".as_ptr().cast())?;
+        let create_factory: CreateFactoryFn = std::mem::transmute(proc);
+
+        let dev_ptr = device.as_raw();
+        let mut factory: *mut std::ffi::c_void = std::ptr::null_mut();
+        if create_factory(dev_ptr, &IID_FACTORY, &mut factory).is_err() || factory.is_null() {
+            return None;
+        }
+        let release = |obj: *mut std::ffi::c_void| {
+            let vtbl = *(obj as *const *const usize);
+            let f: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+            f(obj);
+        };
+
+        // IAmdExtD3DFactory::CreateInterface is vtable slot 3 (after IUnknown).
+        let f_vtbl = *(factory as *const *const usize);
+        let create_iface: CreateInterfaceFn = std::mem::transmute(*f_vtbl.add(3));
+        let mut intrinsics: *mut std::ffi::c_void = std::ptr::null_mut();
+        if create_iface(factory, dev_ptr, &IID_INTRINSICS, &mut intrinsics).is_err()
+            || intrinsics.is_null()
+        {
+            release(factory);
+            return None;
+        }
+
+        // IAmdExtD3DShaderIntrinsics: CheckSupport is slot 4, Enable is slot 5.
+        let i_vtbl = *(intrinsics as *const *const usize);
+        let check_support: CheckSupportFn = std::mem::transmute(*i_vtbl.add(4));
+        let enable: EnableFn = std::mem::transmute(*i_vtbl.add(5));
+
+        // Only activate hardware BVH4 when the driver explicitly advertises
+        // `SUPPORT_INTERSECT_BVH_NODE` (0x19, RDNA 2/3). Falling back to
+        // `SUPPORT_INTERSECT_INTERNAL` (0x0D) on RDNA 4 (GFX12) leaves opcode
+        // 0x22 uninterpreted by amdxc64, returning all-zero ray results.
+        if check_support(intrinsics, SUPPORT_INTERSECT_BVH_NODE) != HRESULT(0) {
+            release(intrinsics);
+            release(factory);
+            return None;
+        }
+        let support_code = SUPPORT_INTERSECT_BVH_NODE;
+        if enable(intrinsics).is_err() {
+            release(intrinsics);
+            release(factory);
+            return None;
+        }
+
+        Some(AmdExtGuard {
+            opcode: OPCODE_INTERSECT_BVH_NODE,
+            support_code,
+            intrinsics,
+            factory,
+        })
+    }
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -62,8 +211,489 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// Returns whether the active D3D12 runtime accepts Shader Model 6.6 directly
+/// indexed descriptor heap root signature flags (`0xc00`).
+///
+/// Windows 10's in-box `d3d12.dll` stops at Shader Model 6.5 and rejects these
+/// flags with `E_INVALIDARG` (`0x80070057`) unless a newer D3D12 Agility SDK
+/// (`D3D12\D3D12Core.dll`) is loaded alongside the executable.
+pub fn supports_directly_indexed_heaps() -> bool {
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut error: Option<ID3DBlob> = None;
+    // SAFETY: empty root signature description with owned output blobs.
+    unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) }.is_ok()
+}
+
+/// PCI vendor IDs for common discrete GPU vendors.
+pub const VENDOR_AMD: u32 = 0x1002;
+pub const VENDOR_NVIDIA: u32 = 0x10de;
+pub const VENDOR_INTEL: u32 = 0x8086;
+
+/// GPU vendor classification for adapter detection and compatibility switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+    Other(u32),
+}
+
+impl GpuVendor {
+    pub const fn from_vendor_id(vendor_id: u32) -> Self {
+        match vendor_id {
+            VENDOR_AMD => Self::Amd,
+            VENDOR_NVIDIA => Self::Nvidia,
+            VENDOR_INTEL => Self::Intel,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Amd => "AMD",
+            Self::Nvidia => "NVIDIA",
+            Self::Intel => "Intel",
+            Self::Other(_) => "GPU",
+        }
+    }
+
+    pub const fn is_nvidia(self) -> bool {
+        matches!(self, Self::Nvidia)
+    }
+}
+
+/// Summary of the preferred hardware D3D12 adapter (DXGI-only, no device creation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub vendor: GpuVendor,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub name: String,
+    pub vram_mb: u64,
+}
+
+impl AdapterInfo {
+    /// Compact display name with repetitive vendor prefixes trimmed for UI chips.
+    pub fn short_name(&self) -> String {
+        let trimmed = self.name.trim();
+        for prefix in [
+            "AMD Radeon(TM) ",
+            "AMD Radeon ",
+            "Radeon(TM) ",
+            "Radeon ",
+            "NVIDIA GeForce ",
+            "NVIDIA ",
+            "Intel(R) Arc(TM) ",
+            "Intel(R) ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                return rest.trim().to_owned();
+            }
+        }
+        trimmed.to_owned()
+    }
+}
+
+fn info_from_desc(desc: &DXGI_ADAPTER_DESC1) -> AdapterInfo {
+    let name = String::from_utf16_lossy(&desc.Description)
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    AdapterInfo {
+        vendor: GpuVendor::from_vendor_id(desc.VendorId),
+        vendor_id: desc.VendorId,
+        device_id: desc.DeviceId,
+        name,
+        vram_mb: (desc.DedicatedVideoMemory as u64) >> 20,
+    }
+}
+
+/// Lightweight DXGI probe for the preferred hardware GPU adapter.
+/// Respects `VICTORY_D3D12_ADAPTER` (index or name substring) identically to
+/// [`create_preferred_device`], without creating a D3D12 device.
+pub fn probe_preferred_adapter() -> Option<AdapterInfo> {
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    // SAFETY: plain read-only DXGI enumeration queries.
+    unsafe {
+        if !requested.is_empty() {
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if software(&desc) {
+                    continue;
+                }
+                let info = info_from_desc(&desc);
+                if adapter_matches(requested, index, &info.name) {
+                    return Some(info);
+                }
+            }
+            return None;
+        }
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            let mut best: Option<(usize, AdapterInfo)> = None;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if software(&desc) {
+                    continue;
+                }
+                let vram = desc.DedicatedVideoMemory;
+                if best.as_ref().is_none_or(|(best_vram, _)| vram > *best_vram) {
+                    best = Some((vram, info_from_desc(&desc)));
+                }
+            }
+            if let Some((_, info)) = best {
+                return Some(info);
+            }
+        }
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut best: Option<(usize, AdapterInfo)> = None;
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if software(&desc) {
+                continue;
+            }
+            let vram = desc.DedicatedVideoMemory;
+            if best.as_ref().is_none_or(|(best_vram, _)| vram > *best_vram) {
+                best = Some((vram, info_from_desc(&desc)));
+            }
+        }
+        best.map(|(_, info)| info)
+    }
+}
+
+/// Enumerates all unique hardware (non-software) D3D12 DXGI adapters on this
+/// machine, sorted by dedicated VRAM descending (discrete GPUs first).
+pub fn probe_all_adapters() -> Vec<AdapterInfo> {
+    let mut out: Vec<(u64, AdapterInfo)> = Vec::new();
+    let mut seen_luids: Vec<(u32, i32)> = Vec::new();
+    // SAFETY: plain read-only DXGI enumeration queries.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return Vec::new();
+        };
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if software(&desc) {
+                continue;
+            }
+            let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+            if seen_luids.contains(&luid) {
+                continue;
+            }
+            seen_luids.push(luid);
+            out.push((desc.DedicatedVideoMemory as u64, info_from_desc(&desc)));
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    out.into_iter().map(|(_, info)| info).collect()
+}
+
+/// Whether `device` supports native SM 6.2 16-bit shader operations (`half`).
+pub fn native_fp16_supported(device: &ID3D12Device) -> bool {
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: plain feature query on a live device.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool()
+    }
+}
+
+/// Whether `device` supports DXR 1.1 inline ray tracing (`RayQuery` +
+/// `ID3D12Device5`).
+pub fn dxr11_supported(device: &ID3D12Device) -> bool {
+    let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: plain feature query on a live device.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut opts5).cast(),
+                size_of_val(&opts5) as u32,
+            )
+            .is_ok()
+    };
+    ok && opts5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+        && device.cast::<ID3D12Device5>().is_ok()
+}
+
+/// Probes whether the requested hardware adapter (or the highest-VRAM hardware
+/// GPU when `adapter_name` is empty) supports DXR 1.1 hardware ray tracing.
+pub fn probe_dxr11(adapter_name: &str) -> bool {
+    let wanted = adapter_name.trim();
+    // SAFETY: read-only DXGI enumeration + temporary D3D12 device feature query.
+    unsafe {
+        let check_adapter = |adapter: &IDXGIAdapter1| -> bool {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return false;
+            }
+            device.as_ref().is_some_and(dxr11_supported)
+        };
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        if !wanted.is_empty() {
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if software(&desc) {
+                    continue;
+                }
+                let info = info_from_desc(&desc);
+                if adapter_matches(wanted, index, &info.name) {
+                    return check_adapter(&adapter);
+                }
+            }
+            return false;
+        }
+        let mut best: Option<(usize, IDXGIAdapter1)> = None;
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if software(&desc) {
+                continue;
+            }
+            let vram = desc.DedicatedVideoMemory;
+            if best.as_ref().is_none_or(|(best_vram, _)| vram > *best_vram) {
+                best = Some((vram, adapter));
+            }
+        }
+        best.is_some_and(|(_, adapter)| check_adapter(&adapter))
+    }
+}
+
+/// Whether `device` is an NVIDIA adapter (`VendorId == 0x10de`).
+pub fn is_nvidia(device: &ID3D12Device) -> bool {
+    adapter_desc(device).is_ok_and(|desc| desc.VendorId == VENDOR_NVIDIA)
+}
+
+fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
+    if let Ok(wanted) = requested.parse::<u32>() {
+        if wanted == index {
+            return true;
+        }
+        // Treat model numbers like "4070", "7900", "9070" as name substrings rather than adapter indices.
+        wanted >= 16 && name.to_lowercase().contains(&requested.to_lowercase())
+    } else {
+        !requested.is_empty() && name.to_lowercase().contains(&requested.to_lowercase())
+    }
+}
+
+fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
+    // SAFETY: plain adapter queries for a live device.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?
+            .GetDesc1()
+    }
+}
+
+fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: a feature structure of the requested type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut sm).cast(),
+            size_of_val(&sm) as u32,
+        )?;
+    }
+    Ok(sm.HighestShaderModel)
+}
+
+fn is_uma(device: &ID3D12Device) -> bool {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: plain feature query on a live device.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+            .is_ok()
+            && arch.UMA.as_bool()
+    }
+}
+
+/// Create the device used by the runtime and offline pipeline checks.
+/// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
+/// Otherwise prefer a discrete (`!UMA`), largest-VRAM SM 6.6 hardware adapter
+/// (tie-breaking by `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` order), so GUI
+/// launches never fall onto an integrated GPU when a discrete card is present.
+pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    // SAFETY: plain adapter queries and device creation.
+    unsafe {
+        let create = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+            let mut device = None;
+            match adapter {
+                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
+            device.ok_or_else(windows::core::Error::empty)
+        };
+        if !requested.is_empty() {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let desc = adapter.GetDesc1()?;
+                let name = String::from_utf16_lossy(&desc.Description);
+                if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0'))
+                {
+                    return create(Some(&adapter));
+                }
+            }
+            return Err(windows::core::Error::new(
+                DXGI_ERROR_NOT_FOUND,
+                format!("VICTORY_D3D12_ADAPTER={requested} matched no hardware adapter"),
+            ));
+        }
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            let mut best: Option<((bool, usize), ID3D12Device)> = None;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if software(&desc) {
+                    continue;
+                }
+                if let Ok(device) = create(Some(&adapter))
+                    && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
+                {
+                    let score = (!is_uma(&device), desc.DedicatedVideoMemory);
+                    if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+                        best = Some((score, device));
+                    }
+                }
+            }
+            if let Some((_, device)) = best {
+                return Ok(device);
+            }
+        }
+        create(None)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_explicit_adapter_matches_an_index_or_name() {
+    let nvidia = "NVIDIA GeForce RTX 3050 Laptop GPU";
+    let integrated = "Intel(R) UHD Graphics";
+    assert!(adapter_matches("1", 1, nvidia));
+    assert!(!adapter_matches("1", 0, integrated));
+    assert!(adapter_matches("geforce rtx 3050", 1, nvidia));
+    assert!(!adapter_matches("nvidia", 0, integrated));
+    assert!(!adapter_matches("", 0, integrated));
+}
+
+#[cfg(test)]
+#[test]
+fn vendor_and_short_name_classify_adapters() {
+    assert_eq!(GpuVendor::from_vendor_id(VENDOR_AMD), GpuVendor::Amd);
+    assert_eq!(GpuVendor::from_vendor_id(VENDOR_NVIDIA), GpuVendor::Nvidia);
+    assert_eq!(GpuVendor::from_vendor_id(VENDOR_INTEL), GpuVendor::Intel);
+    assert_eq!(GpuVendor::from_vendor_id(0x1234), GpuVendor::Other(0x1234));
+    assert_eq!(GpuVendor::Amd.label(), "AMD");
+    assert_eq!(GpuVendor::Nvidia.label(), "NVIDIA");
+    assert!(GpuVendor::Nvidia.is_nvidia());
+    assert!(!GpuVendor::Amd.is_nvidia());
+
+    let nv = AdapterInfo {
+        vendor: GpuVendor::Nvidia,
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0,
+        name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+        vram_mb: 16384,
+    };
+    assert_eq!(nv.short_name(), "RTX 4070 Ti SUPER");
+
+    let amd = AdapterInfo {
+        vendor: GpuVendor::Amd,
+        vendor_id: VENDOR_AMD,
+        device_id: 0,
+        name: "AMD Radeon RX 9070 XT".into(),
+        vram_mb: 16384,
+    };
+    assert_eq!(amd.short_name(), "RX 9070 XT");
+
+    assert!(super::parse_nvidia_mode(None, true));
+    assert!(!super::parse_nvidia_mode(None, false));
+    assert!(super::parse_nvidia_mode(Some("1"), false));
+    assert!(!super::parse_nvidia_mode(Some("0"), true));
+    assert!(super::parse_nvidia_mode(Some("auto"), true));
+}
+
 impl Host {
-    /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
+    /// The preferred hardware adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -85,42 +715,75 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                let hardware = create_preferred_device().map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a
                 // device): that is no hardware device, and the tests that
                 // ask for one skip it, as they do where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
+                if adapter_desc(&hardware).is_ok_and(|desc| software(&desc)) {
+                    return Err("the default device is the software adapter".to_owned());
                 }
+                device = Some(hardware);
             }
             let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm).cast(),
-                    size_of_val(&sm) as u32,
-                )
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!(
-                    "the device supports SM {:#x} only",
-                    sm.HighestShaderModel.0
-                ));
+            let sm = shader_model(&device).map_err(err)?;
+            if sm.0 < D3D_SHADER_MODEL_6_6.0 {
+                return Err(format!("the device supports SM {:#x} only", sm.0));
             }
             Ok(Host { device })
         }
+    }
+
+    /// The name of the adapter that actually created the device.
+    pub fn adapter_name(&self) -> Option<String> {
+        let desc = adapter_desc(&self.device).ok()?;
+        Some(String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned())
+    }
+
+    /// The maximum wave size and whether the adapter is AMD RDNA, for
+    /// offline shader translation followed by host pipeline creation.
+    pub fn translation_caps(&self) -> Option<(u32, bool)> {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a feature structure of the requested type and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }
+        .ok()?;
+        let rdna = waves.WaveLaneCountMin == 32
+            && waves.WaveLaneCountMax == 64
+            && adapter_desc(&self.device).is_ok_and(|desc| desc.VendorId == 0x1002);
+        Some((waves.WaveLaneCountMax, rdna))
+    }
+
+    /// Whether the adapter is an NVIDIA GPU (`VendorId == 0x10de`).
+    pub fn is_nvidia(&self) -> bool {
+        is_nvidia(&self.device)
+    }
+
+    /// Whether the adapter supports native SM 6.2 16-bit shader ops (`half`).
+    pub fn native_fp16_supported(&self) -> bool {
+        native_fp16_supported(&self.device)
+    }
+
+    /// Whether the adapter runs 32-lane waves. A pipeline that declares
+    /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
+    /// (GCN cards such as Polaris).
+    pub fn runs_wave32(&self) -> bool {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a feature structure of the requested type and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }
+        .is_ok_and(|()| (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32))
     }
 
     /// The root signature translated shaders expect: user data per stage
@@ -169,6 +832,11 @@ impl Host {
         views.sort_unstable();
         views.dedup();
         for (slot, kind) in views {
+            let (register, space) = if kind == 2 && slot == super::SLOT_AMD_EXT {
+                (0, super::AMD_EXT_SPACE)
+            } else {
+                (u32::from(slot), super::ROOT_CBV_SPACE)
+            };
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -177,8 +845,8 @@ impl Host {
                 },
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: u32::from(slot),
-                        RegisterSpace: super::ROOT_CBV_SPACE,
+                        ShaderRegister: register,
+                        RegisterSpace: space,
                         Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
                     },
                 },
@@ -410,6 +1078,24 @@ impl Host {
         pso.map_err(err)
     }
 
+    /// A graphics pipeline around a translated geometry shader: a vertex
+    /// shader of ours that feeds its inputs ([`stub_vs`]), then `gs`, then
+    /// `ps` (user data of the three stages: root parameters 0, 1, 2).
+    pub fn geometry_pipeline(
+        &self,
+        gs: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let vs = stub_vs(gs)?;
+        let root = self.root_signature_for(&[
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
+            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])?;
+        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
     /// stage is root parameter 0, the pixel stage's 1).
     pub fn mesh_pipeline(
@@ -599,6 +1285,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         .collect();
     s.m.terminate(b, Term::Ret);
     HostShader {
+        ray_queries: Default::default(),
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
@@ -612,9 +1299,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
-        half_views: Vec::new(),
-        table_reads: None,
-        wave: Default::default(),
     }
 }
 
@@ -999,6 +1683,12 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube array SRV of one level (face size, cubes, texels in
+    /// D3D subresource order: cube 0's six faces first).
+    CubeArray(u32, u32, &'a [[f32; 4]]),
+    /// A square RGBA32F 2D texture SRV with levels (size, mip count, texels
+    /// level by level).
+    Mipped(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
@@ -1007,12 +1697,9 @@ pub enum View<'a> {
     UintTextureUav(u32, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
     HalfUav(u32),
-    /// A typed buffer UAV pre-filled with `data` (`format`, bytes per element).
-    TypedUav {
-        data: &'a [u32],
-        format: DXGI_FORMAT,
-        elem_bytes: u32,
-    },
+    /// A typed buffer UAV in `format`, elements of `bytes` bytes, holding
+    /// `data` (read back after the dispatch as the others are).
+    TypedUav { data: &'a [u32], format: DXGI_FORMAT, bytes: u32 },
     /// A constant buffer of these dwords.
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
@@ -1178,10 +1865,12 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) | View::Mipped(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                            View::CubeArray(n, cubes, t) => (n, n, t, 6 * cubes, 1),
+                            View::Mipped(n, mips, t) => (n, n, t, 1, mips),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1242,9 +1931,24 @@ impl Host {
                                 },
                             },
                         };
+                        let cubes = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                    MipLevels: 1,
+                                    NumCubes: faces / 6,
+                                    ..Default::default()
+                                },
+                            },
+                            ..cube
+                        };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            if matches!(*v, View::CubeArray(..)) {
+                                Some(&cubes as *const _)
+                            } else {
+                                (faces == 6).then_some(&cube as *const _)
+                            },
                             at,
                         );
                         keep.push(tex);
@@ -1288,34 +1992,30 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
-                    View::TypedUav {
-                        data,
-                        format,
-                        elem_bytes,
-                    } => {
+                    View::TypedUav { data, format, bytes } => {
+                        // A typed buffer UAV over a copy of `data`, read
+                        // back whole after the dispatch.
                         let n = data.len() as u32;
-                        let bytes = u64::from(n) * 4;
-                        let elements = (bytes / u64::from(elem_bytes)) as u32;
+                        let size = u64::from(n) * 4;
                         let b = make(
                             D3D12_HEAP_TYPE_DEFAULT,
-                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            &buffer(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        let up = upload(data)?;
-                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        let source = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &source, 0, size);
                         list.ResourceBarrier(&[transition(
                             &b,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )]);
-                        keep.push(up);
+                        keep.push(source);
                         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
-                                    NumElements: elements,
-                                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    NumElements: n * 4 / bytes,
                                     ..Default::default()
                                 },
                             },
@@ -1323,7 +2023,7 @@ impl Host {
                         dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
                         let rb = make(
                             D3D12_HEAP_TYPE_READBACK,
-                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            &buffer(size, D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
                         uavs.push((b, None, n, rb));
@@ -1516,3 +2216,4 @@ impl Host {
         }
     }
 }
+

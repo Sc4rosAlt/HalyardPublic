@@ -9,8 +9,6 @@
 //! `xaudio2`, `xstore` stubs.
 
 #[cfg(windows)]
-pub mod affinity;
-#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
@@ -19,7 +17,7 @@ pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
-pub mod fidelityfx; // KLBF Lab: FSR port (VICTORY_FSR_DLL)
+pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
@@ -33,7 +31,11 @@ pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod theme;
 pub mod xasync;
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -41,9 +43,6 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
-#[cfg(windows)]
-pub(crate) mod mapdefer;
-pub(crate) mod pagekinds; // (coder G) VICTORY_PAGE_KINDS (F24/F25)
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
@@ -63,18 +62,11 @@ pub(crate) fn all() -> Vec<HleModule> {
         xg::module(),
     ];
     #[cfg(windows)]
-    all.push(affinity::module());
-    #[cfg(windows)]
     all.push(apu::module());
     #[cfg(windows)]
     all.push(media::module());
     #[cfg(windows)]
     all.push(dstorage::module());
-    // (KLBF Lab, FSR port) Only when asked for: the title's own upscaler runs otherwise.
-    #[cfg(windows)]
-    if fidelityfx::enabled() {
-        all.push(fidelityfx::module());
-    }
     #[cfg(windows)]
     all.push(files::module());
     #[cfg(windows)]
@@ -86,5 +78,16 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    #[cfg(windows)]
+    if fidelityfx::serving() {
+        all.push(fidelityfx::module());
+    }
+    // Hardware ray tracing (`VICTORY_HW_RT=1`): the title's
+    // `XboxBvhBuilder.dll` is ours. Without the switch the module is not
+    // listed, and the title's DLL is loaded and bound as before.
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
+    }
     all
 }

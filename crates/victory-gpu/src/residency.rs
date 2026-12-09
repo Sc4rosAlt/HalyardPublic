@@ -1,9 +1,26 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
+//!
+//! From codec-d/cool_fox (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a; the
+//! values of the last). Only with `VICTORY_RESIDENCY=1` ([`on`]): the memory
+//! of the system is then asked once a second; below 3 GiB of free RAM or 4 GiB
+//! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
+//! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
+//! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
+//! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
+//! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
+//! Off, nothing here changes anything, except that for 500 ms after the card
+//! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
+
+/// `VICTORY_RESIDENCY=1`: the memory budgets of this module (off by default).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
+}
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -55,13 +72,6 @@ fn sample_commit(now: u64) -> u64 {
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
 
-/// (crossducking, RAZDA4A-XEN) `KLBF_EMERGENCY_RECLAIM=1` (off): free commit under 2.5 GiB,
-/// or the shared GPU memory at 88 % of its budget or more ([`crate::host::Host::video_memory`]).
-pub(crate) fn emergency_pressure(shared: Option<(u64, u64)>) -> bool {
-    let shared_full = shared.is_some_and(|(budget, used)| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88);
-    sample_commit(crate::host::coarse_ms()) < 2560 * MIB || shared_full
-}
-
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
     // Keep a protective floor against Rust/game OOM aborts without starving
     // bindless world textures or one-shot ped decoration bakes when steady-state
@@ -83,6 +93,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    if !on() {
+        return true;
+    }
     has_upload_reserve(sample_commit(now), bake)
 }
 
@@ -90,6 +103,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
+    if !on() {
+        return true;
+    }
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
@@ -99,7 +115,10 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| {
+        on() && (std::env::var_os("VICTORY_RESIDENCY_LIMITED").is_some_and(|v| v == "1")
+            || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    })
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -112,6 +131,9 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    if !on() {
+        return;
+    }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -142,11 +164,6 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
-/// The PC's memory free now, in bytes (0 if Windows does not say).
-pub(crate) fn physical_free() -> u64 {
-    memory_status().map_or(0, |s| s.ullAvailPhys)
-}
-
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
@@ -154,47 +171,11 @@ pub(crate) fn pressured() -> bool {
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
+    if !on() {
+        return false;
+    }
     let now = crate::host::coarse_ms();
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
-}
-
-/// (Fox port C) Which host-RAM caps the texture pass picked by index takes
-/// (`VICTORY_TEXTURE_RAM_CAPS`, default 1 = cool_fox's behaviour, all
-/// caps; A/B candidate): 0 only the critical clause
-/// (commit under 1.5 GiB or an out-of-memory return in the last 500 ms:
-/// 16 MiB a frame); 1 also the soft ones of cool_fox (64 MiB a frame under
-/// pressure or on a <= 32 GiB PC with >= 1 GiB of staging alive, and the
-/// 128 MiB base on a <= 32 GiB PC, as in cool_fox). On our PC (32 GB, run-100) pressure
-/// was on for most of the run from 2.9 GB free physical memory alone, and
-/// the soft caps cut the pass to a third of ours (192 MiB): textures came
-/// later ("due" 58,726 against 29,900). The critical clause alone still
-/// guards against aborts.
-pub(crate) fn soft_caps() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_TEXTURE_RAM_CAPS").is_none_or(|v| v != "0");
-        tracing::info!(
-            "texture pass picked by index under host-RAM pressure: {} (VICTORY_TEXTURE_RAM_CAPS={})",
-            if on { "soft caps of 64 / 128 MiB a frame and the critical 16 MiB" } else { "only the critical 16 MiB cap (commit < 1.5 GiB or out of memory)" },
-            u8::from(on)
-        );
-        on
-    })
-}
-
-/// Frames whose texture pass a host-RAM cap made smaller, since the start:
-/// by the critical clause, by the soft ones.
-pub(crate) static CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// [`prefetch_limit`] as the pass takes it ([`soft_caps`]), counted.
-pub(crate) fn texture_pass_limit(bytes: u64) -> u64 {
-    let critical = critical_commit();
-    let soft = soft_caps();
-    let limit = prefetch_limit(bytes, soft && pressured(), critical, soft && limited_host_ram(), crate::texture::live_staging_bytes());
-    if limit < bytes {
-        CAPPED[usize::from(!critical)].fetch_add(1, Ordering::Relaxed);
-    }
-    limit
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The

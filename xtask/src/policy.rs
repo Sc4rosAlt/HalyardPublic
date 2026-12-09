@@ -15,7 +15,8 @@ const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "svg",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "svg",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -34,9 +35,90 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "crates/victory-formats/src/bcpack-tables.bin",
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
     ),
-    ("apps/victory/klbf-lab.ico", "KLBF Lab's own icon, drawn by us"),
-    ("apps/victory/klbf-lab.rc", "the resource script that puts our icon in the exe"),
-    ("crates/victory-gpu/src/klbf_card.png", "KLBF Lab's own bench card art, drawn by us"),
+    (
+        "bin/fidelityfx-2.4.0/amd_fidelityfx_loader_dx12.dll",
+        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: the PC upscaler's loader (owner's decision, 2026-11-28)",
+    ),
+    (
+        "bin/fidelityfx-2.4.0/amd_fidelityfx_upscaler_dx12.dll",
+        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR 3.1 and 4 (owner's decision, 2026-11-28)",
+    ),
+    (
+        "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
+        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
+    ),
+    (
+        "bin/streamline/sl.interposer.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline interposer (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.common.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline common runtime (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.dlss.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Super Resolution plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.dlss_d.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Ray Reconstruction plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.dlss_g.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Frame Generation plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.nis.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NIS plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.pcl.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA PC Latency plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.reflex.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA Reflex plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/nvngx_dlss.dll",
+        "NVIDIA's signed NGX DLSS Super Resolution redistributable, not from the game (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/nvngx_dlssd.dll",
+        "NVIDIA's signed NGX DLSS Ray Reconstruction redistributable, not from the game (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/nvngx_dlssg.dll",
+        "NVIDIA's signed NGX DLSS Frame Generation redistributable, not from the game (owner's decision, 2026-12-02)",
+    ),
+    (
+        "apps/victory/assets/background.jpg",
+        "Launcher UI background artwork, not from the game (owner's decision, 2026-12-04)",
+    ),
+    (
+        "apps/victory/assets/logo.png",
+        "Launcher UI emblem graphic, not from the game (owner's decision, 2026-12-04)",
+    ),
+    (
+        "apps/victory/assets/icon.ico",
+        "Launcher and game window application icon, not from the game (owner's decision, 2026-12-04)",
+    ),
+    (
+        "crates/victory-gpu/assets/achieve-xbox.wav",
+        "Achievement notification chime (Xbox style), not from the game (owner's decision, 2026-12-06)",
+    ),
+    (
+        "crates/victory-gpu/assets/achieve-ps5.wav",
+        "Achievement notification chime (PS5 style), not from the game (owner's decision, 2026-12-06)",
+    ),
+    (
+        "crates/victory-gpu/assets/achieve-steam.wav",
+        "Achievement notification chime (Steam style), not from the game (owner's decision, 2026-12-06)",
+    ),
+    (
+        "crates/victory-gpu/assets/boot-logo.png",
+        "Starting screen ReVIctory welcome logo, not from the game (owner's decision, 2026-12-06)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.
@@ -94,7 +176,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     )
 }
 
-fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
+pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
     let git = |args: &[&str]| -> Result<Option<Vec<String>>> {
         let out = Command::new("git")
             .args(args)

@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,8 +31,12 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod writer;
+
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+/// Compiler crashes and hangs recorded by `victory warm` and the runtime guard.
+pub const WARM_BAD_FILE: &str = "warm-bad.txt";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -52,17 +56,26 @@ struct Book {
     added: usize,
 }
 
-static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
+struct Recorder {
+    book: Mutex<Book>,
+    writer: writer::Writer,
+}
 
-fn book() -> Option<&'static Mutex<Book>> {
+static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
+
+fn book() -> Option<&'static Recorder> {
     BOOK.get_or_init(|| {
         let dir = super::library::folder().filter(|_| on())?;
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
             walk_pipelines(&dir, |_, bytes| {
+                let info = entry_info(bytes, |_, _| None);
+                if let Some(id) = hex_to_16(&info.title_key) {
+                    keys.insert(id);
+                }
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
@@ -75,26 +88,22 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
-        let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(|| {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                flush();
-            }
-        });
-        spawned.ok()?;
-        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
+        Some(Recorder {
+            writer: writer::Writer::start(flush).ok()?,
+            book: Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }),
+        })
     })
     .as_ref()
 }
 
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
-    let Some(book) = book() else { return };
+    let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
-    let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
@@ -122,28 +131,74 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.added += 1;
 }
 
-/// Writes what was noted.
-fn flush() {
-    let Some(Some(book)) = BOOK.get() else { return };
-    let (dir, new, added) = {
+/// Appends pipelines noted since the last successful write, if the book is active.
+pub fn flush() {
+    let Some(Some(recorder)) = BOOK.get() else { return };
+    flush_book(&recorder.book);
+}
+
+/// Gives the existing writer a short chance to save after the fatal GPU report.
+pub fn flush_on_gpu_failure() {
+    if let Some(Some(recorder)) = BOOK.get() {
+        recorder.writer.request_flush(std::time::Duration::from_millis(250));
+    }
+}
+
+fn flush_book(book: &Mutex<Book>) {
+    // The timer and shutdown may both flush. Keep their writes in order while
+    // allowing the title to note more pipelines during disk I/O.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, mut new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 {
             return;
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
-    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
+    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
+        if bytes.is_empty() {
+            continue;
+        }
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join(file))
-            .and_then(|mut f| f.write_all(bytes));
+            .and_then(|f| append_bytes(f, bytes));
         if let Err(e) = written {
-            tracing::warn!(error = %e, file, "title pipelines not written down");
+            let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+            for (mut older, newer) in new.into_iter().zip(&mut book.new) {
+                if !older.is_empty() {
+                    older.append(newer);
+                    *newer = older;
+                }
+            }
+            book.added += added;
+            drop(book);
+            tracing::warn!(error = %e, file, "keeping unwritten title pipelines for retry");
             return;
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
+}
+
+/// A failed append may already have written a prefix of a record.
+fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let mut written = 0;
+    let result = loop {
+        if written == bytes.len() {
+            break Ok(());
+        }
+        match out.write(&bytes[written..]) {
+            Ok(0) => break Err(Error::from(ErrorKind::WriteZero)),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    bytes.drain(..written);
+    result
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -188,13 +243,222 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
-/// The key of each pipeline known in `dir`, as the early list has it.
-pub fn keys(dir: &Path) -> Vec<String> {
+/// Metadata for one physical row in `known-pipelines.bin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownEntry {
+    /// Replacement-aware key used for `warm-done.txt`, `warm-bad.txt`, and
+    /// `slow-pipelines.txt` (equals `title_key` when no shader in this
+    /// pipeline has an active replacement).
+    pub warm_key: String,
+    /// Replacement-independent canonical title pipeline identity used for
+    /// `early-pipelines.txt` and `known-pipelines.bin` deduplication.
+    pub title_key: String,
+    /// Raw 32-hex-char key stored in the first 16 bytes of the book row
+    /// (kept as a backward-compatibility alias for `early-pipelines.txt`
+    /// entries written while a shader replacement pack was active).
+    pub stored_key: String,
+    /// Primary shader hash for worker compilation grouping (`PS` > `CS` > ...).
+    pub group: [u8; 32],
+}
+
+fn hex_to_16(key: &str) -> Option<[u8; 16]> {
+    if key.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(key.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// Canonical replacement-independent title pipeline key matching un-replaced
+/// [`Pending::new`](super::make::Pending::new) byte-for-byte.
+pub(super) fn title_key_from_parts<'a>(
+    shaders: impl IntoIterator<Item = (&'a str, &'a str, Option<victory_shader::emit::PixelMask>)>,
+    graphics_desc: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    for (stage, short_hash, mask) in shaders {
+        h.update(stage.as_bytes());
+        h.update(short_hash.as_bytes());
+        if let Some(mask) = mask {
+            h.update(b"masked");
+            h.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+        }
+    }
+    h.update(graphics_desc.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// Replacement-aware pipeline key derived strictly from canonical `title_key`
+/// plus active `shader-replace/` digests (never double-folding a previously
+/// replaced key). Returns `title_key` unchanged when no replacement applies.
+pub(super) fn warm_key_from_parts<'a>(
+    title_key: &str,
+    replacements: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>,
+) -> String {
+    let mut it = replacements.into_iter().peekable();
+    if it.peek().is_none() {
+        return title_key.to_owned();
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(title_key.as_bytes());
+    h.update(b"shader-replace");
+    for (stage, digest) in it {
+        h.update(stage.as_bytes());
+        h.update(digest);
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+pub(super) fn title_key_for_shaders(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    let graphics_desc = graphics.map(GraphicsState::describe).unwrap_or_default();
+    title_key_from_parts(
+        shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.mask)),
+        &graphics_desc,
+    )
+}
+
+pub(super) fn warm_key_for_shaders(
+    title_key: &str,
+    shaders: &[Arc<Shader>],
+    replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+) -> String {
+    let mut replaced: Vec<(&'static str, [u8; 32])> = Vec::new();
+    for s in shaders {
+        // Masked twins never receive shader replacements (`Shader::translated`).
+        if s.mask.is_none()
+            && let Some(rep) = replace_lookup(&s.hash, s.stage)
+        {
+            replaced.push((s.stage, rep));
+        }
+    }
+    warm_key_from_parts(title_key, replaced.iter().map(|(s, d)| (*s, d)))
+}
+
+/// Effective warm key, canonical title key, stored key, and primary shader
+/// group hash for one `known-pipelines.bin` entry.
+///
+/// Reconstructs canonical `title_key` from the entry's `(stage, shader_hash,
+/// GraphicsState)` payload so legacy book rows written while a shader pack was
+/// active never double-fold and always match base `early-pipelines.txt` entries.
+/// Minimal or truncated synthetic rows (such as 16-byte test fixtures) fall
+/// back gracefully to `stored_key`.
+fn entry_info(
+    e: &[u8],
+    replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+) -> KnownEntry {
+    let stored_key: String = e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+    let mut best_hash = [0u8; 32];
+    let mut best_rank = 0u8;
+    let mut parsed_shaders: Vec<(&'static str, String)> = Vec::new();
+    let mut replaced: Vec<(&'static str, [u8; 32])> = Vec::new();
+    let mut canonical_title_key: Option<String> = None;
+
+    if let Some(mut rest) = e.get(16..)
+        && let Some((&count, after)) = rest.split_first()
+        && count > 0
+    {
+        rest = after;
+        let mut ok = true;
+        for i in 0..count {
+            let Some((head, after)) = rest.split_first_chunk::<33>() else {
+                ok = false;
+                break;
+            };
+            rest = after;
+            let stage_idx = head[0];
+            let rank = stage_group_rank(stage_idx);
+            if i == 0 || rank > best_rank {
+                best_rank = rank;
+                best_hash.copy_from_slice(&head[1..]);
+            }
+            let Some(&stage) = STAGES.get(usize::from(stage_idx)) else {
+                ok = false;
+                break;
+            };
+            let mut short = String::with_capacity(16);
+            for b in &head[1..9] {
+                use std::fmt::Write;
+                let _ = write!(short, "{b:02x}");
+            }
+            if let Some(rep) = replace_lookup(&short, stage) {
+                replaced.push((stage, rep));
+            }
+            parsed_shaders.push((stage, short));
+        }
+        if ok
+            && let Some((&has_graphics, g_rest)) = rest.split_first()
+        {
+            let graphics_desc = match has_graphics {
+                0 => Some(String::new()),
+                _ => GraphicsState::get(g_rest).map(|g| g.describe()),
+            };
+            if let Some(desc) = graphics_desc {
+                canonical_title_key = Some(title_key_from_parts(
+                    parsed_shaders.iter().map(|(s, h)| (*s, h.as_str(), None)),
+                    &desc,
+                ));
+            }
+        }
+    }
+
+    let (title_key, warm_key) = match canonical_title_key {
+        Some(canonical) => {
+            let warm = warm_key_from_parts(&canonical, replaced.iter().map(|(s, d)| (*s, d)));
+            (canonical, warm)
+        }
+        None => (stored_key.clone(), stored_key.clone()),
+    };
+    KnownEntry {
+        warm_key,
+        title_key,
+        stored_key,
+        group: best_hash,
+    }
+}
+
+/// Returns one [`KnownEntry`] per physical row in `known-pipelines.bin`,
+/// preserving exact 1:1 row indexing with [`WarmWorker`].
+pub fn entries(dir: &Path) -> Vec<KnownEntry> {
+    let has_rep = crate::shader_replace::has_any();
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+        if !has_rep {
+            all.push(entry_info(e, |_, _| None));
+        } else {
+            all.push(entry_info(e, |h, s| crate::shader_replace::key_digest(h, s).copied()));
+        }
     });
     all
+}
+
+/// The key of each pipeline known in `dir` (with active `shader-replace/`
+/// digests folded into affected pipelines).
+pub fn keys(dir: &Path) -> Vec<String> {
+    entries(dir).into_iter().map(|e| e.warm_key).collect()
+}
+
+/// Priority order when choosing a pipeline's primary shader for grouping:
+/// heavier stages (pixel, compute, mesh) dominate DXIL -> ISA compile time,
+/// so grouping state variants by their primary shader lets the first variant
+/// warm the driver's per-shader ISA cache for every variant after it.
+fn stage_group_rank(stage_idx: u8) -> u8 {
+    match stage_idx {
+        1 => 6, // pixel
+        5 => 5, // compute
+        7 => 4, // mesh
+        4 => 3, // geometry
+        6 => 2, // amplification
+        0 => 1, // vertex
+        _ => 0,
+    }
+}
+
+/// Returns `(warm_key_hex, primary_shader_hash)` for every pipeline known in `dir`.
+pub fn keys_with_groups(dir: &Path) -> Vec<(String, [u8; 32])> {
+    entries(dir).into_iter().map(|e| (e.warm_key, e.group)).collect()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -208,49 +472,333 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Whether `warm-bad.txt` is ignored (`VICTORY_WARM_BAD=0`).
+pub fn bad_list_disabled() -> bool {
+    std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0")
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Formats a `warm-bad.txt` entry with the pipeline key in column one (so
+/// older binaries still quarantine the key) and a tagged fingerprint so
+/// driver or translator updates retry it automatically.
+pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        format!("{key} fp={fingerprint}")
+    } else {
+        format!("{key} fp={fingerprint} {reason}")
+    }
+}
+
+/// Pipeline keys from `warm-bad.txt` that apply to `fingerprint`.
+///
+/// Blank lines and `#` comments are ignored. Entries tagged with a
+/// fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
+/// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their
+/// fingerprint matches `fingerprint`, so a driver or translator update
+/// automatically retries them. Legacy or manually added bare-key lines
+/// (`<key> ...`) continue to apply regardless of fingerprint.
+pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if let Some(second) = parts.next() {
+            if let Some(fp) = second.strip_prefix("fp=")
+                && is_hex(fp, 16)
+            {
+                if fp == fingerprint {
+                    keys.insert(first.to_owned());
+                }
+                continue;
+            }
+            if is_hex(first, 16) && is_hex(second, 32) {
+                if first == fingerprint {
+                    keys.insert(second.to_owned());
+                }
+                continue;
+            }
+        }
+        keys.insert(first.to_owned());
+    }
+    keys
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// not used unless [`use_library`] is also called).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
-    for n in which {
-        let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
-        let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+/// Enables `ID3D12PipelineLibrary1` persistence in a warm worker so compiled
+/// PSOs are written directly into `host-pipelines*.bin` (used on NVIDIA where
+/// the library stores compiled SASS directly).
+pub fn use_library(dir: PathBuf) {
+    super::library::use_pipeline_cache(dir);
+}
+
+/// The shaders the pipelines in `dir` name (`known-shaders.bin`), which the
+/// warm's workers read ([`WarmWorker::open`] gives up without it): its path,
+/// or the path and why it cannot be opened.
+pub fn shaders_file(dir: &Path) -> Result<PathBuf, (PathBuf, std::io::Error)> {
+    let path = dir.join(SHADERS);
+    std::fs::File::open(&path).map(|_| path.clone()).map_err(|e| (path, e))
+}
+
+/// Whether a live host D3D12 device is available (false if `VICTORY_D3D12_ADAPTER`
+/// matched no installed GPU or D3D12 initialization failed).
+pub fn has_host_device() -> bool {
+    crate::host::host().is_some()
+}
+
+/// Pre-populates `static-samplers.txt` from all shaders currently in
+/// `shaders-pack.bin` (NVIDIA `VICTORY_SAMPLER_ORDER` only) before warm
+/// workers launch so their very first `samplers::prime()` primes every static
+/// sampler in deterministic order and every PSO can be stored in the library.
+pub fn seed_static_samplers() {
+    if !super::samplers::on() {
+        return;
     }
+    let list = crate::shader_cache::collect_packed_static_samplers();
+    if !list.is_empty() {
+        super::samplers::know(&list);
+    }
+}
+
+/// Flushes the pipeline library if enabled via [`use_library`].
+pub fn save_library() {
+    super::library::save(true);
+}
+
+/// Current process working-set size in bytes (0 if unavailable). Used by
+/// persistent warm workers to recycle cleanly before compiler memory grows
+/// unbounded across tens of thousands of pipelines.
+pub fn process_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: valid struct with `cb` initialized, querying current process.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok != 0 { pmc.WorkingSetSize as u64 } else { 0 }
+}
+
+/// The parts AMD's driver (RX 9070 XT, 32.0.32029) keeps its disk cache of
+/// compiled pipelines in, for each executable (by its file name, under
+/// `%LOCALAPPDATA%\AMD\DxcCache`, `<name hash>.<…>.<n>.parc`, n = 0 to 9).
+/// A process takes the first part no other process holds and keeps it while
+/// it lives; it reads all ten. The eleventh process of one executable at a
+/// time gets a cache of other names (another second word in the file
+/// names), which no process that has one of the ten reads, and it does not
+/// read the ten: it compiles every pipeline, and what it compiles is compiled
+/// again by the runs. Measured (2026-11-27): eleven processes
+/// of one executable holding the cache and a twelfth started beside them,
+/// each compiling a pipeline of its own (500 to 800 ms); afterwards, alone,
+/// the first ten's came from the cache in 0.6 ms, the eleventh's and the
+/// twelfth's were compiled again (680 and 780 ms); and an eleventh process
+/// beside ten compiled one the ten parts held (560 ms, against 0.6 alone). A warm of 21 processes
+/// left 4.5 GB in such a cache beside the 9.6 GB of the ten parts, and 20 of
+/// 117 pipelines the runs had found slow (outside the early list) were
+/// compiled again in a process of its own (0.2 to 3.9 s each), against 2
+/// of 297 at random.
+pub const DRIVER_CACHE_PARTS: usize = 10;
+
+/// How many other processes of this executable (by file name) run now:
+/// each holds one of the driver's cache parts ([`DRIVER_CACHE_PARTS`]).
+pub fn others_of_this_executable() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let Some(name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+    else {
+        return 0;
+    };
+    let me = std::process::id();
+    let mut count = 0;
+    // SAFETY: a snapshot we close; entries of the size the calls ask for.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            if exe == name && entry.th32ProcessID != me {
+                count += 1;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    count
+}
+
+/// Long-lived in-process warm session: indexes `known-shaders.bin` and
+/// `known-pipelines.bin` ONCE and keeps translated DXIL shaders + root
+/// signatures warm in RAM across all batches, eliminating per-batch process
+/// respawns, full-file rescans, and 400 ms driver cache open stalls.
+pub struct WarmWorker {
+    places: HashMap<[u8; 32], (u8, u64, u32)>,
+    shader_file: std::fs::File,
+    pipelines: Vec<Vec<u8>>,
+    shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>>,
+    warmed: std::sync::atomic::AtomicBool,
+}
+
+impl WarmWorker {
+    pub fn open(dir: &Path) -> Option<Self> {
+        fault_log::start();
+        let mut places = HashMap::new();
+        walk_shaders(dir, |stage, hash, at, len| {
+            let _ = places.insert(hash, (stage, at, len));
+        });
+        let shader_file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+        let mut pipelines = Vec::new();
+        walk_pipelines(dir, |_, bytes| {
+            pipelines.push(bytes.to_vec());
+        });
+        Some(Self {
+            places,
+            shader_file,
+            pipelines,
+            shaders: Mutex::new(HashMap::new()),
+            warmed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn load_shader(&self, stage: &'static str, hash: &[u8; 32]) -> Option<Arc<Shader>> {
+        use std::os::windows::fs::FileExt;
+        if let Some(s) = self.shaders.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
+            return Some(s.clone());
+        }
+        let &(_, at, len) = self.places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        let mut done = 0;
+        while done < bytes.len() {
+            match self.shader_file.seek_read(&mut bytes[done..], at + done as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => done += n,
+            }
+        }
+        let s = super::shader(stage, &bytes);
+        self.shaders.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
+        Some(s)
+    }
+
+    /// Compiles `which` on `threads` threads using the shared in-memory shader
+    /// and pipeline tables. Returns indices refused by the host driver mid-batch.
+    pub fn make_batch(
+        &self,
+        which: &[usize],
+        threads: usize,
+        each: impl FnMut(usize, Option<(f64, bool)>) + Send,
+    ) -> Vec<usize> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let each = Mutex::new(each);
+        let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let refused = Mutex::new(Vec::new());
+        let shader_fn = |stage: &'static str, hash: &[u8; 32]| self.load_shader(stage, hash);
+        let work = |one: bool| {
+            while !stop.load(Ordering::Relaxed) {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&n) = which.get(at) else { return };
+                let Some(entry) = self.pipelines.get(n) else { continue };
+                tell(n, None);
+                fault_log::making(n);
+                let began = std::time::Instant::now();
+                let parsed = parse(entry, &shader_fn);
+                let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
+                if !made {
+                    // Only treat failures as a driver refusal (which tears down the
+                    // busy worker and isolates the pipeline) when every shader actually
+                    // translated — untranslatable shaders should never kill a persistent worker.
+                    let all_translated = parsed
+                        .as_ref()
+                        .is_some_and(|(shaders, _)| shaders.iter().all(|s| s.translated().is_some()));
+                    if all_translated {
+                        fault_log::refused(n);
+                        if at + 1 < which.len() || threads > 1 {
+                            stop.store(true, Ordering::Relaxed);
+                            refused.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                            return;
+                        }
+                    }
+                }
+                tell(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                if one {
+                    return;
+                }
+            }
+        };
+        let threads = threads.clamp(1, which.len().max(1));
+        if threads == 1 {
+            work(false);
+        } else {
+            // Only the very first pipeline of this worker process opens the
+            // driver cache (~400 ms); subsequent batches go straight to full
+            // multithreading with zero startup stall.
+            if !self.warmed.swap(true, Ordering::Relaxed) {
+                work(true);
+            }
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| work(false));
+                }
+            });
+        }
+        refused.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file) on
+/// `threads` threads, and lets each go again: the driver's cache on disk
+/// keeps them. `each` is told the number before, and what came of it after:
+/// milliseconds and whether there is one (from any of the threads, one at a
+/// time).
+///
+/// Returns the numbers of pipelines the host refused while others were still
+/// to come, at which the threads stopped (each finishing the one it was
+/// making) without telling `each` how they went: in many processes at once,
+/// AMD's driver (RX 9070 XT, 32.0.32029) refuses some pipelines it makes
+/// alone, now with "out of memory", now with its device removed, after
+/// which it refuses every one (44 of 10,000 in one warm, at 21 processes;
+/// all 10 tried alone were made). The caller makes them again alone and the
+/// rest in a process of their own.
+pub fn make(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    each: impl FnMut(usize, Option<(f64, bool)>) + Send,
+) -> Vec<usize> {
+    let Some(worker) = WarmWorker::open(dir) else {
+        return Vec::new();
+    };
+    worker.make_batch(which, threads, each)
 }
 
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    shader: &impl Fn(&'static str, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -261,7 +809,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(shader(STAGES.get(usize::from(head[0]))?, &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -415,9 +963,181 @@ impl GraphicsState {
     }
 }
 
+/// Diagnostics of `victory warm`'s processes (`VICTORY_WARM_FAULTS=<file>`):
+/// an access violation in one appends a line to the file before the process
+/// ends as it would anyway: the pipeline being made and how many came before
+/// it in this process, the time since the process began making them, whether
+/// the faulting thread is the one making them, the fault address and the
+/// instruction's module and offset.
+mod fault_log {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    /// The threads making pipelines and the pipeline each is making.
+    static MAKERS: [(AtomicU32, AtomicUsize); 64] = [const { (AtomicU32::new(0), AtomicUsize::new(usize::MAX)) }; 64];
+
+    pub(super) fn start() {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        let Some(path) = std::env::var_os("VICTORY_WARM_FAULTS") else { return };
+        if FILE.set(path.into()).is_err() {
+            return;
+        }
+        let _ = BEGAN.set(Instant::now());
+        // SAFETY: a handler that lives as long as the process.
+        unsafe { AddVectoredExceptionHandler(1, Some(fault)) };
+    }
+
+    /// The pipeline thread `thread` is making, if it makes them.
+    fn made_by(thread: u32) -> Option<usize> {
+        MAKERS
+            .iter()
+            .find(|(t, _)| t.load(Ordering::Relaxed) == thread)
+            .map(|(_, n)| n.load(Ordering::Relaxed))
+    }
+
+    /// Pipeline `n` has no host pipeline (the reason is in the process's log).
+    pub(super) fn refused(n: usize) {
+        if let Some(path) = FILE.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "pipeline {n}: no host pipeline");
+            }
+        }
+    }
+
+    pub(super) fn making(n: usize) {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        if FILE.get().is_some() {
+            // SAFETY: a plain query.
+            let thread = unsafe { GetCurrentThreadId() };
+            let slot = MAKERS.iter().find(|(t, _)| t.load(Ordering::Relaxed) == thread).or_else(|| {
+                MAKERS
+                    .iter()
+                    .find(|(t, _)| t.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+            });
+            if let Some((_, making)) = slot {
+                making.store(n, Ordering::Relaxed);
+            }
+            COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    unsafe extern "system" fn fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+            GetModuleHandleExW,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
+        // SAFETY: the system passes a live record and context.
+        let (record, rip) = unsafe { (&*(*info).ExceptionRecord, (*(*info).ContextRecord).Rip) };
+        if record.ExceptionCode != ACCESS_VIOLATION {
+            return 0;
+        }
+        let mut module = std::ptr::null_mut();
+        let mut name = [0u16; 260];
+        // SAFETY: looks up the module holding the address, no reference; room for the name.
+        let place = unsafe {
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                rip as *const u16,
+                &mut module,
+            ) != 0
+            {
+                let len = GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) as usize;
+                let file = String::from_utf16_lossy(&name[..len]);
+                let file = file.rsplit('\\').next().unwrap_or_default().to_owned();
+                format!("{file}+{:#x}", rip as usize - module as usize)
+            } else {
+                format!("{rip:#x}")
+            }
+        };
+        // SAFETY: a plain query.
+        let thread = unsafe { GetCurrentThreadId() };
+        let making = made_by(thread);
+        let line = format!(
+            "pipeline {} (number {} in this process) at {:.0} ms: thread {} ({}, library call {}), {} address {:#x}, at {place}\n",
+            making.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+            COUNT.load(Ordering::Relaxed),
+            BEGAN.get().map_or(0.0, |b| b.elapsed().as_secs_f64() * 1e3),
+            thread,
+            if making.is_some() { "one making pipelines" } else { "another" },
+            super::super::library::call_of(thread).unwrap_or("none"),
+            if record.ExceptionInformation[0] == 0 { "reading" } else { "writing" },
+            record.ExceptionInformation[1],
+        );
+        if let Some(path) = FILE.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaders_file_names_the_file_it_cannot_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, e) = shaders_file(tmp.path()).unwrap_err();
+        assert_eq!(path, tmp.path().join(SHADERS));
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(&path, [1]).unwrap();
+        assert_eq!(shaders_file(tmp.path()).unwrap(), path);
+    }
+
+    #[test]
+    fn failed_open_retries_before_later_records() {
+        for blocked in [SHADERS, PIPELINES] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let book = Mutex::new(Book {
+                dir: dir.into(),
+                keys: HashSet::new(),
+                shaders: HashSet::new(),
+                new: [vec![1], vec![11]],
+                added: 1,
+            });
+            std::fs::create_dir(dir.join(blocked)).unwrap();
+            flush_book(&book);
+            std::fs::remove_dir(dir.join(blocked)).unwrap();
+            {
+                let mut b = book.lock().unwrap();
+                assert_eq!(b.added, 1);
+                b.new[0].push(2);
+                b.new[1].push(12);
+                b.added += 1;
+            }
+            flush_book(&book);
+            flush_book(&book);
+            assert_eq!(std::fs::read(dir.join(SHADERS)).unwrap(), [1, 2]);
+            assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
+            assert_eq!(book.lock().unwrap().added, 0);
+        }
+    }
+
+    #[test]
+    fn a_short_write_keeps_only_the_unwritten_suffix() {
+        let mut pending = vec![1, 2, 3, 4, 5];
+        let mut first = [0; 2];
+        // A fixed-size output accepts the prefix, then returns Ok(0).
+        let err = append_bytes(&mut first[..], &mut pending).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(first, [1, 2]);
+        assert_eq!(pending, [3, 4, 5]);
+        let mut rest = Vec::new();
+        append_bytes(&mut rest, &mut pending).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(rest, [3, 4, 5]);
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {
@@ -476,5 +1196,180 @@ mod tests {
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_keys_expire_with_fingerprint_and_skip_comments() {
+        let k_stale = "a".repeat(32);
+        let k_warm = "b".repeat(32);
+        let k_no_reason = "c".repeat(32);
+        let k_tab = "d".repeat(32);
+        let k_fp_first = "e".repeat(32);
+        let k_legacy = "f".repeat(32);
+        let k_bare = "1".repeat(32);
+        let k_bad_tag = "2".repeat(32);
+
+        let warm_line = format_bad_entry(&k_warm, "8899aabbccddeeff", "hung for 180 s");
+        assert_eq!(warm_line.split(' ').next(), Some(k_warm.as_str()));
+        let stale_line = format_bad_entry(&k_stale, "0011223344556677", "exit code: 0xc0000005");
+        let no_reason_line = format_bad_entry(&k_no_reason, "8899aabbccddeeff", "");
+        assert_eq!(no_reason_line, format!("{k_no_reason} fp=8899aabbccddeeff"));
+
+        let text = format!(
+            "\n   \n# comment\n   # indented comment\n\
+             {stale_line}\n\
+             {warm_line}\n\
+             {no_reason_line}\n\
+             \t{k_tab}\tfp=8899aabbccddeeff\tended the compiler\n\
+             8899aabbccddeeff {k_fp_first} legacy fp-first\n\
+             {k_legacy} legacy crash\n\
+             {k_bare}\n\
+             manual-skip-key reason\n\
+             {k_bad_tag} fp=nothex reason\n"
+        );
+
+        assert_eq!(
+            parse_bad_keys(&text, "8899aabbccddeeff"),
+            HashSet::from([
+                k_warm,
+                k_no_reason,
+                k_tab,
+                k_fp_first,
+                k_legacy.clone(),
+                k_bare.clone(),
+                "manual-skip-key".to_owned(),
+                k_bad_tag.clone(),
+            ])
+        );
+        assert_eq!(
+            parse_bad_keys(&text, "0011223344556677"),
+            HashSet::from([
+                k_stale,
+                k_legacy.clone(),
+                k_bare.clone(),
+                "manual-skip-key".to_owned(),
+                k_bad_tag.clone(),
+            ])
+        );
+        assert_eq!(
+            parse_bad_keys(&text, "ffffffffffffffff"),
+            HashSet::from([
+                k_legacy,
+                k_bare,
+                "manual-skip-key".to_owned(),
+                k_bad_tag,
+            ])
+        );
+    }
+
+    #[test]
+    fn shader_replace_changes_only_affected_pipeline_keys() {
+        let mut entry = vec![0xabu8; 16];
+        entry.push(1); // 1 shader
+        entry.push(5); // compute
+        let mut sh = [0u8; 32];
+        sh[..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0]);
+        entry.extend_from_slice(&sh);
+        entry.push(0); // no graphics state
+
+        let expected_title = title_key_from_parts([("compute", "123456789abcdef0", None)], "");
+        let plain = entry_info(&entry, |_, _| None);
+        assert_eq!(plain.title_key, expected_title);
+        assert_eq!(plain.warm_key, expected_title);
+        assert_eq!(plain.stored_key, "ab".repeat(16));
+        assert_eq!(plain.group, sh);
+
+        let other = entry_info(&entry, |h, s| {
+            (h == "0000000000000000" && s == "compute").then_some([1u8; 32])
+        });
+        assert_eq!(other.warm_key, plain.warm_key);
+        assert_eq!(other.title_key, plain.title_key);
+
+        let rep_v1 = entry_info(&entry, |h, s| {
+            (h == "123456789abcdef0" && s == "compute").then_some([1u8; 32])
+        });
+        let rep_v2 = entry_info(&entry, |h, s| {
+            (h == "123456789abcdef0" && s == "compute").then_some([2u8; 32])
+        });
+        assert_eq!(rep_v1.title_key, expected_title);
+        assert_eq!(rep_v2.title_key, expected_title);
+        assert_ne!(rep_v1.warm_key, plain.warm_key);
+        assert_ne!(rep_v2.warm_key, plain.warm_key);
+        assert_ne!(rep_v1.warm_key, rep_v2.warm_key);
+        assert_eq!(rep_v1.warm_key.len(), 32);
+    }
+
+    #[test]
+    fn canonical_title_key_eliminates_double_fold_handles_graphics_and_minimal_rows() {
+        let vs_bytes = b"synthetic-vertex-container";
+        let ps_bytes = b"synthetic-pixel-container";
+        let vs_full = *blake3::hash(vs_bytes).as_bytes();
+        let ps_full = *blake3::hash(ps_bytes).as_bytes();
+        let vs_short = blake3::hash(vs_bytes).to_hex()[..16].to_owned();
+        let ps_short = blake3::hash(ps_bytes).to_hex()[..16].to_owned();
+
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+
+        // Build two physical rows for the exact same graphics pipeline:
+        // row 0 has canonical title_key in e[..16], row 1 has a legacy replaced key in e[..16].
+        let expected_title = title_key_from_parts(
+            [("vertex", vs_short.as_str(), None), ("pixel", ps_short.as_str(), None)],
+            &g.describe(),
+        );
+        let build_row = |prefix: [u8; 16]| {
+            let mut row = prefix.to_vec();
+            row.push(2); // 2 shaders
+            row.push(0); // vertex
+            row.extend_from_slice(&vs_full);
+            row.push(1); // pixel
+            row.extend_from_slice(&ps_full);
+            row.push(1); // has graphics state
+            g.put(&mut row);
+            row
+        };
+        let canonical_prefix = hex_to_16(&expected_title).unwrap();
+        let legacy_prefix = [0xdeu8; 16];
+        let row_canonical = build_row(canonical_prefix);
+        let row_legacy = build_row(legacy_prefix);
+
+        let pack_a = |h: &str, s: &str| (h == ps_short && s == "pixel").then_some([0xaa; 32]);
+        let info_canonical = entry_info(&row_canonical, pack_a);
+        let info_legacy = entry_info(&row_legacy, pack_a);
+
+        // Both rows reconstruct the exact same title_key and warm_key (no double-fold!).
+        assert_eq!(info_canonical.title_key, expected_title);
+        assert_eq!(info_legacy.title_key, expected_title);
+        assert_eq!(info_canonical.warm_key, info_legacy.warm_key);
+        assert_ne!(info_canonical.warm_key, expected_title);
+        assert_eq!(info_canonical.stored_key, expected_title);
+        assert_eq!(info_legacy.stored_key, "de".repeat(16));
+        // Primary group prefers pixel over vertex.
+        assert_eq!(info_canonical.group, ps_full);
+
+        // When pack is removed, both rows return to canonical title_key.
+        let removed_legacy = entry_info(&row_legacy, |_, _| None);
+        assert_eq!(removed_legacy.warm_key, expected_title);
+        assert_eq!(removed_legacy.title_key, expected_title);
+
+        // Minimal 16-byte synthetic row (as used in warm_bad.rs) falls back to stored_key.
+        let minimal = [0x33u8; 16];
+        let min_info = entry_info(&minimal, pack_a);
+        assert_eq!(min_info.title_key, "33".repeat(16));
+        assert_eq!(min_info.warm_key, "33".repeat(16));
+        assert_eq!(min_info.stored_key, "33".repeat(16));
+
+        // Truncated row mid-shader list falls back cleanly for BOTH title_key and warm_key.
+        let mut truncated = [0x44u8; 16].to_vec();
+        truncated.push(2); // claims 2 shaders
+        truncated.push(1); // pixel (matches pack_a!)
+        truncated.extend_from_slice(&ps_full);
+        // second shader missing -> truncated
+        let trunc_info = entry_info(&truncated, pack_a);
+        assert_eq!(trunc_info.title_key, "44".repeat(16));
+        assert_eq!(trunc_info.warm_key, "44".repeat(16));
+        assert_eq!(trunc_info.stored_key, "44".repeat(16));
     }
 }

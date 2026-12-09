@@ -49,9 +49,6 @@
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
 
-#[cfg(windows)]
-#[allow(unused_imports)]
-use crate::drawmeter::CountBarriers as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -102,94 +99,49 @@ pub(crate) fn wanted() -> bool {
             tier,
             on,
             floor_kb = floor() >> 10,
+            all = all(),
             "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND=1)"
         );
         on
     })
 }
 
-/// (Fox V, `VICTORY_LEVELS_ALL=1`, default off; only with
-/// [`wanted`]) Every texture that fits this path is made this way, not only
-/// those that do not hold all their levels: those take tiles for every level
-/// at their first upload (`Staging::held_levels` answers all of them).
-pub(crate) fn all_levels() -> bool {
+/// `VICTORY_LEVELS_ALL=1`: any large 2D single-layer mipmapped texture the
+/// title fills may be made level by level, even when all its memory is
+/// already committed (off by default; [`wanted`] still has to be on).
+pub(crate) fn all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_LEVELS_ALL").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("every texture that fits takes tiled card memory (VICTORY_LEVELS_ALL=1)");
-        }
-        on
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEVELS_ALL").is_some_and(|v| v == "1"))
 }
 
-/// (Fox V, `VICTORY_LEVELS_ALL`) Which test a host copy of a title texture
-/// made with the switch passed or failed first, for [`status`].
-#[derive(Clone, Copy)]
-pub(crate) enum Refused {
-    /// Not a texture the title fills (a target, depth, written by shaders).
-    Fills,
-    /// Not two-dimensional.
-    Dimension,
-    /// An array or cube.
-    Array,
-    /// One level only.
-    OneLevel,
-    /// Multisampled.
-    Samples,
-    /// Not placed in title memory.
-    NotPlaced,
-    /// A layout the upload cannot read (none, or XOR mode).
-    Layout,
-    /// Under the floor ([`floor`]).
-    Small,
-    /// Holds all its levels (without the switch only).
-    Held,
-    /// The card made no reserved texture of it.
-    Reserve,
-    /// The card's tiling of it does not fit ([`Tiled::make`]).
-    Tiling,
-    /// Taken: made tiled.
-    Taken,
+/// The floor for an explicit `VICTORY_LEVELS_MIN_KB` (at least 64 KiB), or
+/// else: 256 KiB on a card of 9 GiB or less, a megabyte above that.
+fn parse_floor_for(value: Option<&str>, vram_budget: Option<u64>) -> u64 {
+    const SMALL_VRAM_CEILING: u64 = 9 << 30;
+    if let Some(kb) = value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return kb.max(64).saturating_mul(1024);
+    }
+    if vram_budget.is_some_and(|budget| budget > 0 && budget <= SMALL_VRAM_CEILING) {
+        256 << 10
+    } else {
+        1 << 20
+    }
 }
 
-const REFUSED: usize = 12;
-const REFUSED_NAMES: [&str; REFUSED] = [
-    "not filled by the title",
-    "not 2D",
-    "array or cube",
-    "one level",
-    "multisampled",
-    "not placed in title memory",
-    "layout not readable",
-    "under the floor",
-    "holds all levels",
-    "no reserved texture",
-    "tiling does not fit",
-    "TAKEN",
-];
-
-/// Since the start, by [`Refused`]: host copies and their bytes.
-static REFUSALS: [[AtomicU64; REFUSED]; 2] = [const { [const { AtomicU64::new(0) }; REFUSED] }; 2];
-
-pub(crate) fn refused(why: Refused, bytes: u64) {
-    REFUSALS[0][why as usize].fetch_add(1, Ordering::Relaxed);
-    REFUSALS[1][why as usize].fetch_add(bytes, Ordering::Relaxed);
-}
-
-fn parse_floor(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
-}
-
-/// The bytes from which a texture is made this way: a megabyte, or
-/// `VICTORY_LEVELS_MIN_KB`. (The accounting of run 189: the levels not
-/// held are 1.9 MB a copy on some 1,600 copies; a 512x512 texture has six
-/// tiles at most, and most of the calls for nothing.)
+/// The bytes from which a texture is made this way: a megabyte (256 KiB on a
+/// card of 9 GiB or less), or `VICTORY_LEVELS_MIN_KB`. (The accounting of run
+/// 189: the levels not held are 1.9 MB a copy on some 1,600 copies; a 512x512
+/// texture has six tiles at most, and most of the calls for nothing.)
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
+    *BYTES.get_or_init(|| {
+        let value = std::env::var("VICTORY_LEVELS_MIN_KB").ok();
+        if value.as_deref().and_then(|v| v.trim().parse::<u64>().ok()).is_some() {
+            return parse_floor_for(value.as_deref(), None);
+        }
+        let budget = host().and_then(|h| h.video_memory()).map(|memory| memory[0]);
+        parse_floor_for(None, budget)
+    })
 }
 
 /// The bytes of the tiles given to textures now: the card's memory they
@@ -252,6 +204,13 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            crate::ledger::note(
+                &fresh.heap,
+                crate::ledger::slot_in(&SLOT, "heaps of tiles for levels on demand", true),
+                u64::from(HEAP_TILES) * TILE,
+                || "a heap of tiles".into(),
+            );
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -281,16 +240,6 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     Some((h.heap.clone(), index, runs))
 }
 
-/// (Memory Light, from vix0e0e/VIctory-LITE) `KLBF_TILE_IDLE_RELEASE=1` (or
-/// `VICTORY_TILE_IDLE_RELEASE=1`): a heap of tiles all free goes even when it
-/// is the pool's only one.
-fn tile_idle_release() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("KLBF_TILE_IDLE_RELEASE").or_else(|_| std::env::var("VICTORY_TILE_IDLE_RELEASE")).is_ok_and(|v| v.trim() == "1")
-    })
-}
-
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
 /// touch become one. A heap with every tile free goes back to the card,
 /// unless it is the pool's only one. (Called when the texture that held
@@ -312,7 +261,7 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     }
     h.free = joined;
     let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && (pool.iter().flatten().count() > 1 || tile_idle_release()) {
+    if all_free && pool.iter().flatten().count() > 1 {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
@@ -727,18 +676,11 @@ impl Drop for Tiled {
     }
 }
 
-/// Views moved by [`show_from`] whose `ResourceMinLODClamp` was above 0 and
-/// is now kept as it is (before fxceless 41f9857 it was lowered by the shift).
-pub(crate) static KEPT_MIN_LOD: AtomicU64 = AtomicU64::new(0);
-
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
 /// before `first` of a texture of `levels` levels: it starts at `first` if
 /// it started before it, shows as many levels fewer (clamped to the
-/// remaining levels). `ResourceMinLODClamp` is measured from mip 0 of the
-/// resource, so moving the start of the view keeps that field as the title
-/// set it (fxceless 41f9857, V1 visual fixes): lowered, the view could
-/// sample a level the title held back. [`KEPT_MIN_LOD`] counts the views
-/// where that mattered.
+/// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
+/// the effective minimum LOD stays at the same resource level.
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
     if first >= levels {
         return;
@@ -753,7 +695,7 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
         }
         if *min_lod > 0.0 {
-            KEPT_MIN_LOD.fetch_add(1, Ordering::Relaxed);
+            *min_lod = (*min_lod - fewer as f32).max(0.0);
         }
     };
     match desc.ViewDimension {
@@ -776,16 +718,6 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 pub(crate) fn status() {
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-    if all_levels() && wanted() {
-        // (Fox V) Printed at zero too.
-        let mut line = String::from("tiled host copies (VICTORY_LEVELS_ALL=1), since the start, by the first test failed:");
-        for (i, name) in REFUSED_NAMES.iter().enumerate() {
-            let n = REFUSALS[0][i].load(Ordering::Relaxed);
-            let mb = REFUSALS[1][i].load(Ordering::Relaxed) >> 20;
-            line.push_str(&format!(" {name} {n} ({mb} MB);"));
-        }
-        tracing::info!("{line}");
-    }
     if s[4] == 0 {
         return;
     }
@@ -1165,11 +1097,11 @@ void look() {
                             list.CopyTextureRegion(&sub(texture, level as u32), 0, 0, 0, &placed(upload, *f), None);
                         }
                     }
-                    list.barriers_counted(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     for (level, f) in footprints.iter().enumerate() {
                         list.CopyTextureRegion(&placed(&back, *f), 0, 0, 0, &sub(texture, level as u32), None);
                     }
-                    list.barriers_counted(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 }
             });
             let mut read = Vec::new();
@@ -1288,7 +1220,7 @@ void look() {
             // SAFETY: an open list and live resources.
             unsafe {
                 list.CopyTextureRegion(&sub(&source, 0), 0, 0, 0, &placed(&source_bytes, source_layout.footprints[0]), None);
-                list.barriers_counted(&[transition(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.ResourceBarrier(&[transition(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 // No tiles yet: this copy goes nowhere.
                 list.CopyTextureRegion(&sub(&texture, level), 0, 0, 0, &sub(&source, 0), None);
             }
@@ -1438,14 +1370,14 @@ void look() {
         rig.run(|list| {
             // SAFETY: an open list and live objects.
             unsafe {
-                list.barriers_counted(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
                 list.SetDescriptorHeaps(&[Some(views.clone())]);
                 list.SetComputeRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
                 list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
                 list.Dispatch(1, 1, 1);
-                list.barriers_counted(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&back, 0, &words, 0, 16);
             }
         });
@@ -1572,15 +1504,15 @@ void look() {
 
     #[test]
     fn floor_saturates_instead_of_wrapping() {
-        assert_eq!(parse_floor(None), 1 << 20);
-        assert_eq!(parse_floor(Some("0")), 64 << 10);
-        assert_eq!(parse_floor(Some("2048")), 2048 << 10);
-        assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
-        assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
+        assert_eq!(parse_floor_for(None, None), 1 << 20);
+        assert_eq!(parse_floor_for(Some("0"), None), 64 << 10);
+        assert_eq!(parse_floor_for(Some("2048"), None), 2048 << 10);
+        assert_eq!(parse_floor_for(Some(&(1u64 << 54).to_string()), None), u64::MAX);
+        assert_eq!(parse_floor_for(Some(&u64::MAX.to_string()), None), u64::MAX);
     }
 
     #[test]
-    fn show_from_clamps_2d_and_2d_array_and_keeps_min_lod() {
+    fn show_from_clamps_2d_and_2d_array_and_adjusts_min_lod() {
         let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -1600,7 +1532,7 @@ void look() {
         assert_eq!(v2d.MostDetailedMip, 3);
         // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
         assert_eq!(v2d.MipLevels, 8);
-        assert_eq!(v2d.ResourceMinLODClamp, 3.5);
+        assert_eq!(v2d.ResourceMinLODClamp, 0.5);
 
         let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1622,7 +1554,7 @@ void look() {
         let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
         assert_eq!(varr.MostDetailedMip, 2);
         assert_eq!(varr.MipLevels, 4);
-        assert_eq!(varr.ResourceMinLODClamp, 1.5);
+        assert_eq!(varr.ResourceMinLODClamp, 0.0);
     }
 
     #[test]
@@ -1682,5 +1614,26 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::parse_floor_for;
+
+    #[test]
+    fn the_floor_follows_the_card_and_the_explicit_setting() {
+        // Unset: a megabyte, 256 KiB on a card of 9 GiB or less (0 treated as unknown).
+        assert_eq!(parse_floor_for(None, None), 1 << 20);
+        assert_eq!(parse_floor_for(None, Some(0)), 1 << 20);
+        assert_eq!(parse_floor_for(None, Some(16 << 30)), 1 << 20);
+        assert_eq!(parse_floor_for(None, Some(9 << 30)), 256 << 10);
+        assert_eq!(parse_floor_for(None, Some(8 << 30)), 256 << 10);
+        // Explicit wins, in kilobytes, at least 64 KiB.
+        assert_eq!(parse_floor_for(Some("2048"), Some(8 << 30)), 2 << 20);
+        assert_eq!(parse_floor_for(Some("64"), None), 64 << 10);
+        assert_eq!(parse_floor_for(Some("1"), None), 64 << 10);
+        // Not a number: as unset.
+        assert_eq!(parse_floor_for(Some("yes"), Some(8 << 30)), 256 << 10);
     }
 }

@@ -19,7 +19,7 @@ services de la console et en traduisant son rendu graphique vers Direct3D 12.
 - de code ou de document obtenu sous accord de confidentialité (NDA) ou par une fuite.
 
 Le dépôt est surveillé dans ce sens : un fichier `.gitignore` et une vérification automatique
-(`cargo xtask policy`, voir [docs/asset-policy.md](docs/asset-policy.md)) refusent les fichiers du jeu.
+(`cargo xtask policy`) refusent les fichiers du jeu.
 
 ## 2. Ta copie du jeu : ta responsabilité
 

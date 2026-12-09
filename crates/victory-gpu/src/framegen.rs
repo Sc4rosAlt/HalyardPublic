@@ -1,761 +1,2528 @@
-//! (KLBF Lab, 27/11) AMD's frame generation on the host (`KLBF_FRAMEGEN=1`,
-//! launcher `-FrameGen`, off by default; needs the FSR redirect,
-//! `VICTORY_FSR_DLL`, whose folder must also hold AMD's signed
-//! `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`):
-//! the window's swap chain is AMD's frame generation one ([`swap_chain`]), a
-//! frame generation context is fed by the title's own upscale (`prepare`: its
-//! depth, motion vectors, jitter and camera, at the render size the upscaler
-//! was given), and each present is interpolated from the image before it and
-//! the one it shows. Series S, or Series X with `KLBF_X_FSR=1`: without a
-//! FidelityFX upscale nothing is prepared and frames are presented as they are.
+//! AMD FidelityFX frame generation (FSR frame interpolation) on top of the
+//! PC FSR upscaler (`victory_hle::modules::fidelityfx`). Opt-in:
+//! `VICTORY_FSR_FRAMEGEN=1` (`0` off; unset: what the menu saved last, off
+//! by default), and only with the PC upscaler (-Fsr3/-Fsr4K), whose
+//! dispatch has the depth, motion vectors and camera values it needs.
 //!
-//! Ported from gleaf-6/VIctory-7900XTX- (`framegen.rs`, 252ccc10), itself from
-//! MrSkelee/VIctory-MrSkele-AMD's `ffx.rs`, which started from our own
-//! lab39-framegen (ef3f4f4). The interface is already in the image
-//! (`crate::compose`), so no UI resource is registered: generated frames
-//! interpolate it with the rest, and text can shimmer on fast motion.
+//! Pieces:
+//! - [`use_dir`]: `amd_fidelityfx_framegeneration_dx12.dll` from the same
+//!   folder as the upscaler (`VICTORY_FIDELITYFX_DIR`). Missing, a warning
+//!   says which file of which release to copy there, and the run upscales
+//!   only.
+//! - The presenter (`crate::host`) makes its swap chain through the DLL
+//!   ([`Swap::create`]): FFX's frame-interpolation swap chain, which stands
+//!   in for the DXGI one (same buffers, same `Present`), presents the real
+//!   frames and the generated ones in between on its own thread, and paces
+//!   them.
+//! - [`prepare`], called by the upscaler bridge right after it recorded the
+//!   title's upscaling on the title's list: the same depth and motion
+//!   vectors in the same states, the jitter, the frame time and the camera
+//!   values go to FFX's prepare pass on that list. FSR 4's ML generation
+//!   wants the camera's position and axes too, which the title's upscaling
+//!   gives none of: they come from its velocity pass's constant buffer
+//!   ([`camera`]), or the fixed ones stand in where that does not validate.
+//!   The frame generation context is made at the first one, for the swap
+//!   chain's size and format and the upscaler's flags and largest render
+//!   size.
+//! - Per present ([`Swap::before_present`]): the configuration (on or off,
+//!   the frame number, the scene's rectangle in the composited buffer).
+//!   Generation runs for a present only when a prepare was recorded for it
+//!   (the title's menus and loading screens skip the upscaler: they are shown
+//!   as they are), and is suspended on AMD's swap chain for a present it
+//!   cannot be prepared for, with the presents it gave it waited for, so no
+//!   stale generated frame is shown over the title's. A context is made for
+//!   the composited back buffer, which AMD's swap chain gives the runtime as
+//!   the colour input, and the generation rectangle is the scene's viewport
+//!   in it ([`frame_geometry`]); a context made for another input size, or a
+//!   changed rectangle, starts the interpolation anew (iceboerg00/larp-amd
+//!   PR #622: a context made for the picture's size had black generated
+//!   frames in a larger back buffer). The menu's switch
+//!   ([`crate::live::FRAMEGEN`]) turns it on and off from one frame to the
+//!   next; the swap chain stays FFX's.
+//! - Our overlay is drawn into a texture of its own that FFX lays over each
+//!   presented frame, real and generated ([`Swap::overlay`]), so it is not
+//!   interpolated; the presents that may still be copying it are waited for
+//!   before it is drawn again. The title's HUD is kept out of interpolation by
+//!   the picture as it was before the title's UI composite, given to FFX as
+//!   the HUD-less picture ([`hudless_on`], [`capture_hudless`],
+//!   [`Swap::hudless`]) only where it matches the proxy's input geometry.
 //!
-//! What it is worth: it does not make the title faster. The card shows two
-//! frames per real one, the interpolation being work of its own on the same
-//! card, and the input is as late as the real frames (a little later: one is
-//! held back to interpolate towards). AMD recommends a base of 60 fps; at
-//! about 16 real frames a second it adds latency (60+ ms) and artifacts
-//! (ghosting, torn edges on fast motion and camera cuts).
-//!
-//! (27/11) FSR 4's frame generation is RX 9000 only: on any other card the
-//! FSR 3.1 frame generation of the same DLL is picked by hand ([`fsr3_providers`]),
-//! never none. F7 pauses it and starts it again ([`toggle`]): paused, each
-//! present is the real frame only, so nothing (the interface included) is
-//! interpolated. Both ideas from BigCheese's
-//! VIctory-BigCheese v2.1, written again here.
+//! The FFI below is written by hand after the public API headers of AMD's
+//! FidelityFX SDK v2.4.0 (`ffx_api.h`, `ffx_api_types.h`,
+//! `ffx_framegeneration.h`, `dx12/ffx_api_framegeneration_dx12.h`;
+//! Copyright (c) Advanced Micro Devices, Inc., MIT licence): type ids and
+//! the layouts of the few descriptions used, nothing else of the headers.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::ffi::{CStr, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
-};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
-use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::core::Interface;
 
-/// The API's types and constants (`ffx_api.h`, `ffx_framegeneration.h`, SDK
-/// 2.4). The console's own names are the same: the title's DLLs are the same
-/// API since FSR 3.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Header {
-    kind: u64,
-    next: *mut Header,
+/// The title's world camera from its velocity pass, for FSR 4's ML
+/// generation (`PrepareV2`).
+pub(crate) mod camera;
+
+/// The DLL frame generation needs, next to the upscaler's.
+pub const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
+/// Where it comes from: the release the folder's other two DLLs are of.
+pub const SOURCE: &str = "AMD FidelityFX SDK v2.4.0 (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, release v2.4.0), file Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll";
+
+/// The API's type ids and descriptions (see the module's note).
+#[allow(dead_code)]
+mod ffi {
+    use std::ffi::c_void;
+
+    pub const OK: u32 = 0;
+    pub const UNKNOWN_DESCTYPE: u32 = 2;
+    pub const NO_PROVIDER: u32 = 4;
+    pub const PARAMETER: u32 = 6;
+    pub const NO_SUPPORT_NEW_DESCTYPE: u32 = 7;
+
+    pub const BACKEND_DX12: u64 = 2;
+    pub const GET_VERSIONS: u64 = 4;
+    pub const OVERRIDE_VERSION: u64 = 5;
+    pub const GET_PROVIDER_VERSION: u64 = 6;
+
+    pub const CREATE_FRAMEGENERATION: u64 = 0x2_0001;
+    pub const CONFIGURE_FRAMEGENERATION: u64 = 0x2_0002;
+    pub const PREPARE: u64 = 0x2_0004;
+    pub const PREPARE_V2: u64 = 0x2_000c;
+    pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x2_000e;
+    /// 4.0.2, as `(major << 22) | (minor << 12) | patch`.
+    pub const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
+
+    pub const SWAPCHAIN_FOR_HWND: u64 = 0x3_0006;
+    pub const SWAPCHAIN_REGISTER_UI: u64 = 0x3_0002;
+    pub const SWAPCHAIN_WAIT_FOR_PRESENTS: u64 = 0x3_0007;
+    pub const SWAPCHAIN_VERSION: u64 = 0x3_000b;
+    /// 4.0.0.
+    pub const SWAPCHAIN_DX12_VERSION: u32 = 4 << 22;
+
+    // Creation flags of frame generation (bits 1 to 4 are the upscaler's).
+    /// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: the context may
+    /// run generation on async compute when a configuration allows it.
+    pub const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
+    pub const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
+    pub const MOTION_VECTORS_JITTER_CANCELLATION: u32 = 1 << 2;
+    pub const DEPTH_INVERTED: u32 = 1 << 3;
+    pub const DEPTH_INFINITE: u32 = 1 << 4;
+    pub const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+
+    // Composition of the UI texture.
+    pub const UI_PREMULTIPLIED: u32 = 1 << 0;
+    pub const UI_DOUBLE_BUFFERED: u32 = 1 << 1;
+
+    // Resource description values.
+    pub const TEXTURE_2D: u32 = 2;
+    pub const USAGE_RENDER_TARGET: u32 = 1;
+    pub const STATE_PIXEL_COMPUTE_READ: u32 = 0x4 | 0x8;
+    pub const STATE_COMPUTE_READ: u32 = 0x4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Header {
+        pub kind: u64,
+        pub next: *mut Header,
+    }
+
+    impl Header {
+        pub const fn new(kind: u64) -> Header {
+            Header {
+                kind,
+                next: std::ptr::null_mut(),
+            }
+        }
+    }
+
+    /// A resource, its description (type, format, width, height, depth,
+    /// mips, flags, usage) and its state.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Resource {
+        pub resource: *mut c_void,
+        pub description: [u32; 8],
+        pub state: u32,
+    }
+
+    impl Resource {
+        pub const EMPTY: Resource = Resource {
+            resource: std::ptr::null_mut(),
+            description: [0; 8],
+            state: 0,
+        };
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub width: i32,
+        pub height: i32,
+    }
+
+    #[repr(C)]
+    pub struct Backend {
+        pub header: Header,
+        pub device: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct Version {
+        pub header: Header,
+        pub version: u32,
+    }
+
+    #[repr(C)]
+    pub struct OverrideVersion {
+        pub header: Header,
+        pub id: u64,
+    }
+
+    #[repr(C)]
+    pub struct GetVersions {
+        pub header: Header,
+        pub create_kind: u64,
+        pub device: *mut c_void,
+        pub count: *mut u64,
+        pub ids: *mut u64,
+        pub names: *mut *const std::ffi::c_char,
+    }
+
+    #[repr(C)]
+    pub struct ProviderVersion {
+        pub header: Header,
+        pub id: u64,
+        pub name: *const std::ffi::c_char,
+    }
+
+    #[repr(C)]
+    pub struct CreateFrameGeneration {
+        pub header: Header,
+        pub flags: u32,
+        pub display_size: [u32; 2],
+        pub max_render_size: [u32; 2],
+        pub back_buffer_format: u32,
+    }
+
+    pub type Generate = unsafe extern "C" fn(*mut DispatchFrameGeneration, *mut c_void) -> u32;
+    pub type PresentCallback = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+
+    #[repr(C)]
+    pub struct ConfigureFrameGeneration {
+        pub header: Header,
+        pub swap_chain: *mut c_void,
+        pub present_callback: Option<PresentCallback>,
+        pub present_callback_context: *mut c_void,
+        pub generate: Option<Generate>,
+        pub generate_context: *mut c_void,
+        pub enabled: bool,
+        pub allow_async: bool,
+        pub hudless: Resource,
+        pub flags: u32,
+        pub only_generated: bool,
+        pub rect: Rect,
+        pub frame: u64,
+    }
+
+    /// What the swap chain asks the generation callback to record.
+    #[repr(C)]
+    pub struct DispatchFrameGeneration {
+        pub header: Header,
+        pub list: *mut c_void,
+        pub present_color: Resource,
+        pub outputs: [Resource; 4],
+        pub generated: u32,
+        pub reset: bool,
+        pub transfer_function: u32,
+        pub luminance: [f32; 2],
+        pub rect: Rect,
+        pub frame: u64,
+    }
+
+    /// The prepare pass, as the SDK first had it (no camera vectors).
+    #[repr(C)]
+    pub struct Prepare {
+        pub header: Header,
+        pub frame: u64,
+        pub flags: u32,
+        pub list: *mut c_void,
+        pub render_size: [u32; 2],
+        pub jitter: [f32; 2],
+        pub motion_scale: [f32; 2],
+        pub frame_time_ms: f32,
+        pub reset: bool,
+        pub near: f32,
+        pub far: f32,
+        pub fov: f32,
+        pub meters: f32,
+        pub depth: Resource,
+        pub motion: Resource,
+    }
+
+    /// The prepare pass with the camera's position and axes.
+    #[repr(C)]
+    pub struct PrepareV2 {
+        pub v1: Prepare,
+        pub position: [f32; 3],
+        pub up: [f32; 3],
+        pub right: [f32; 3],
+        pub forward: [f32; 3],
+    }
+
+    #[repr(C)]
+    pub struct SwapChainForHwnd {
+        pub header: Header,
+        pub swap_chain: *mut *mut c_void,
+        pub hwnd: *mut c_void,
+        pub desc: *mut c_void,
+        pub fullscreen: *mut c_void,
+        pub factory: *mut c_void,
+        pub queue: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct RegisterUi {
+        pub header: Header,
+        pub ui: Resource,
+        pub flags: u32,
+    }
+
+    const _: () = assert!(size_of::<Resource>() == 48);
+    const _: () = assert!(size_of::<CreateFrameGeneration>() == 40);
+    const _: () = assert!(size_of::<ConfigureFrameGeneration>() == 144);
+    const _: () = assert!(std::mem::offset_of!(ConfigureFrameGeneration, hudless) == 64);
+    const _: () = assert!(std::mem::offset_of!(ConfigureFrameGeneration, rect) == 120);
+    const _: () = assert!(std::mem::offset_of!(DispatchFrameGeneration, reset) == 268);
+    const _: () = assert!(size_of::<DispatchFrameGeneration>() == 312);
+    const _: () = assert!(std::mem::offset_of!(Prepare, list) == 32);
+    const _: () = assert!(std::mem::offset_of!(Prepare, near) == 72);
+    const _: () = assert!(std::mem::offset_of!(Prepare, depth) == 88);
+    const _: () = assert!(size_of::<Prepare>() == 184);
+    const _: () = assert!(size_of::<PrepareV2>() == 232);
+    const _: () = assert!(size_of::<SwapChainForHwnd>() == 64);
+    const _: () = assert!(size_of::<RegisterUi>() == 72);
 }
 
-/// `FfxApiResource`: the resource, its description, its state.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Resource {
-    pub resource: *mut std::ffi::c_void,
-    pub description: [u32; 8],
-    pub state: u32,
-}
-const _: () = assert!(std::mem::size_of::<Resource>() == 0x30);
+pub use ffi::Resource;
 
-impl Resource {
-    /// A resource that is not there (a slot the title left empty).
-    pub const NONE: Resource = Resource {
-        resource: std::ptr::null_mut(),
-        description: [0; 8],
-        state: 0,
-    };
-}
-
-const OK: u32 = 0;
-const GET_VERSIONS: u64 = 4;
-const OVERRIDE_VERSION: u64 = 5;
-const GET_PROVIDER_VERSION: u64 = 6;
-const CREATE_FRAMEGEN: u64 = 0x0002_0001;
-const CONFIGURE_FRAMEGEN: u64 = 0x0002_0002;
-const DISPATCH_FRAMEGEN_PREPARE_V2: u64 = 0x0002_000c;
-const CREATE_SWAP_CHAIN_FOR_HWND: u64 = 0x0003_0006;
-const DISPATCH_SWAP_CHAIN_WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
-const CREATE_SWAP_CHAIN_VERSION: u64 = 0x0003_000b;
-const BACKEND_DX12: u64 = 2;
-/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` of SDK 2.4 (4.0.0).
-const SWAP_CHAIN_VERSION: u32 = 4 << 22;
-
-/// `ffxCreateContextDescFrameGenerationSwapChainVersionDX12`.
-#[repr(C)]
-struct Version {
-    header: Header,
-    version: u32,
-}
-
-/// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`.
-#[repr(C)]
-struct CreateSwapChainForHwnd {
-    header: Header,
-    swap_chain: *mut *mut std::ffi::c_void,
-    hwnd: *mut std::ffi::c_void,
-    desc: *const std::ffi::c_void,
-    fullscreen: *const std::ffi::c_void,
-    factory: *mut std::ffi::c_void,
-    queue: *mut std::ffi::c_void,
-}
-
-/// `ffxCreateBackendDX12Desc`.
-#[repr(C)]
-struct BackendDx12 {
-    header: Header,
-    device: *mut std::ffi::c_void,
-}
-
-/// `ffxCreateContextDescFrameGeneration`.
-#[repr(C)]
-struct CreateFramegen {
-    header: Header,
-    flags: u32,
-    display: [u32; 2],
-    max_render: [u32; 2],
-    format: u32,
-}
-
-type GenerateCallback = unsafe extern "C" fn(*mut Header, *mut std::ffi::c_void) -> u32;
-
-/// `ffxConfigureDescFrameGeneration`.
-#[repr(C)]
-struct ConfigureFramegen {
-    header: Header,
-    swap_chain: *mut std::ffi::c_void,
-    present_callback: *const std::ffi::c_void,
-    present_context: *mut std::ffi::c_void,
-    generate_callback: Option<GenerateCallback>,
-    generate_context: *mut std::ffi::c_void,
-    enabled: bool,
-    async_workloads: bool,
-    hudless: Resource,
-    flags: u32,
-    only_generated: bool,
-    rect: [i32; 4],
-    frame: u64,
-}
-const _: () = assert!(std::mem::size_of::<ConfigureFramegen>() == 0x90);
-
-/// `ffxDispatchDescFrameGenerationPrepareV2`.
-#[repr(C)]
-struct PrepareV2 {
-    header: Header,
-    frame: u64,
-    flags: u32,
-    command_list: *mut std::ffi::c_void,
-    render_size: [u32; 2],
-    jitter: [f32; 2],
-    motion_vector_scale: [f32; 2],
-    frame_time_delta: f32,
-    reset: bool,
-    camera: [f32; 4],
-    depth: Resource,
-    motion_vectors: Resource,
-    camera_vectors: [f32; 12],
-}
-const _: () = assert!(std::mem::size_of::<PrepareV2>() == 0xe8);
-
-const NO_RESOURCE: Resource = Resource {
-    resource: std::ptr::null_mut(),
-    description: [0; 8],
-    state: 0,
-};
-
-type Create = unsafe extern "C" fn(
-    *mut *mut std::ffi::c_void,
-    *mut Header,
-    *const std::ffi::c_void,
-) -> u32;
-type Call = unsafe extern "C" fn(*mut *mut std::ffi::c_void, *const Header) -> u32;
+type Create = unsafe extern "C" fn(*mut *mut c_void, *mut ffi::Header, *const c_void) -> u32;
+type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+type Call = unsafe extern "C" fn(*mut *mut c_void, *mut ffi::Header) -> u32;
 
 struct Api {
+    _library: Library,
     create: Create,
+    destroy: Destroy,
     configure: Call,
     dispatch: Call,
-    destroy: Call,
-    query: Call,
+    /// The frame generation provider asked for (the newest 4.x, ML, where
+    /// offered; else the newest FSR 3.1), and its name; `None`: the DLL's
+    /// default.
+    provider: Option<(u64, String)>,
 }
 
-/// What the frame generation context is made with, learnt from the upscale
-/// context and the swap chain.
-struct Framegen {
-    upscale_flags: u32,
-    max_render: [u32; 2],
-    display: [u32; 2],
-    /// An `FfxApiSurfaceFormat`.
+struct Library(windows_sys::Win32::Foundation::HMODULE);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: this owns the reference LoadLibraryExW returned.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+    }
+}
+
+// SAFETY: a loaded module's code and its handle.
+unsafe impl Send for Api {}
+// SAFETY: as above.
+unsafe impl Sync for Api {}
+
+static API: OnceLock<Api> = OnceLock::new();
+
+/// What this run's frame generation is, for the menu and the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Not asked for.
+    Off,
+    /// Asked for without the PC upscaler.
+    NoUpscaler,
+    /// Asked for; the DLL is not in the folder (its path).
+    Missing(PathBuf),
+    /// Asked for; the DLL or its swap chain failed (why).
+    Failed(String),
+    /// The DLL is loaded; no swap chain yet.
+    Loaded,
+    /// The swap chain is FFX's: generation switches from frame to frame.
+    Ready,
+}
+
+static STATUS: Mutex<Status> = Mutex::new(Status::Off);
+
+fn set_status(status: Status) {
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = status;
+}
+
+pub(crate) fn status() -> Status {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// `VICTORY_FSR_FRAMEGEN` (`1` on, `0` off), else what the menu saved
+/// (`fsr_framegen`), else off.
+fn parse_asked(variable: Option<&str>, saved: Option<&str>) -> bool {
+    match variable.map(str::trim) {
+        Some(v) if !v.is_empty() => v != "0",
+        _ => saved.is_some_and(|v| v.trim() == "1"),
+    }
+}
+
+/// Whether this run asks specifically for AMD FSR Frame Generation
+/// (`VICTORY_FSR_FRAMEGEN=1`, or saved `fsr_framegen=1` when unset).
+fn fsr_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        parse_asked(
+            std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
+            crate::overlay::saved("fsr_framegen").as_deref(),
+        )
+    })
+}
+
+/// Whether the FFX frame-interpolation proxy swap chain should be loaded for
+/// this run: only when FSR frame generation is asked for (or explicitly forced
+/// via `VICTORY_FSR_FRAMEGEN_PROXY=1`). Bypassing the FFX proxy when
+/// `VICTORY_FSR_FRAMEGEN=0` avoids its internal present-thread pacing bubbles
+/// and extra swap-chain VRAM, using a direct DXGI swap chain instead (matching
+/// NVIDIA DLSS-G's restart-to-arm behavior in `live.rs` / `Status::Off`).
+fn should_load_proxy(fsr_asked: bool, proxy_env: Option<&str>) -> bool {
+    fsr_asked || proxy_env.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether this run asks for frame generation (read once): either NVIDIA DLSS
+/// Frame Generation (`VICTORY_DLSS_FRAMEGEN=1`) or AMD FSR Frame Generation
+/// (`VICTORY_FSR_FRAMEGEN=1` or saved `fsr_framegen`).
+pub fn asked() -> bool {
+    crate::dlss::fg_requested() || fsr_asked()
+}
+
+/// Frame generation was asked for but the run has no PC upscaler.
+pub fn no_upscaler() {
+    if fsr_asked() {
+        tracing::warn!(
+            "FidelityFX frame generation was asked for (VICTORY_FSR_FRAMEGEN) but the run has no PC FSR upscaler (-Fsr3 or -Fsr4K, VICTORY_FSR_4K), whose depth and motion vectors it needs: not used"
+        );
+        set_status(Status::NoUpscaler);
+    }
+}
+
+/// Loads the frame generation DLL from `dir` (the upscaler's folder) if
+/// AMD FSR frame generation is asked for (or `VICTORY_FSR_FRAMEGEN_PROXY=1`).
+/// Without it, uses a direct DXGI swap chain; when asked for and missing, says
+/// what to copy there.
+pub fn use_dir(dir: &Path) {
+    if API.get().is_some() {
+        return;
+    }
+    let fsr_on = fsr_asked();
+    if !should_load_proxy(
+        fsr_on,
+        std::env::var("VICTORY_FSR_FRAMEGEN_PROXY").ok().as_deref(),
+    ) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "FidelityFX: frame generation is off; using a direct DXGI swap chain (set VICTORY_FSR_FRAMEGEN=1 or VICTORY_FSR_FRAMEGEN_PROXY=1 for FFX frame generation)"
+            );
+        });
+        return;
+    }
+    let path = dir.join(DLL);
+    if !path.is_file() {
+        if !fsr_on {
+            return;
+        }
+        tracing::warn!(
+            folder = %dir.display(),
+            file = DLL,
+            from = SOURCE,
+            "FidelityFX frame generation was asked for (VICTORY_FSR_FRAMEGEN) but its DLL is not in the FidelityFX folder: upscaling only. Copy the file named here from the release named here into that folder"
+        );
+        set_status(Status::Missing(path));
+        return;
+    }
+    match load(&path) {
+        Ok(api) => {
+            let provider = api
+                .provider
+                .as_ref()
+                .map_or("the DLL's default", |(_, name)| name.as_str())
+                .to_owned();
+            if API.set(api).is_ok() {
+                tracing::info!(folder = %dir.display(), provider, "FidelityFX: frame generation loaded; the swap chain is made through it");
+                set_status(Status::Loaded);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "FidelityFX frame generation could not be used: upscaling only");
+            set_status(Status::Failed(e));
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<Api, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
+    };
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated full path; its own folder and System32 only.
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return Err(format!(
+            "{DLL} did not load ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let library = Library(module);
+    let find = |name: &CStr| {
+        // SAFETY: a loaded module and a NUL-terminated name.
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            .map(|f| f as *const c_void)
+            .ok_or_else(|| format!("{DLL} has no {}", name.to_string_lossy()))
+    };
+    // SAFETY: the API's exports, with its signatures.
+    let (create, destroy, configure, query, dispatch) = unsafe {
+        (
+            std::mem::transmute::<*const c_void, Create>(find(c"ffxCreateContext")?),
+            std::mem::transmute::<*const c_void, Destroy>(find(c"ffxDestroyContext")?),
+            std::mem::transmute::<*const c_void, Call>(find(c"ffxConfigure")?),
+            std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?),
+            std::mem::transmute::<*const c_void, Call>(find(c"ffxDispatch")?),
+        )
+    };
+    let device = crate::host::host()
+        .ok_or("there is no host GPU")?
+        .device
+        .clone();
+    let offered = versions(query, &device);
+    tracing::info!(
+        offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+        "FidelityFX: frame generation versions the SDK offers this adapter"
+    );
+    // (FSR 4's generation where the SDK offers it for the card, with the
+    // title's own camera from its velocity pass when that validates: seen
+    // from above, 3.1 left a faint second copy of cars and people on the road
+    // beside them. `VICTORY_FRAMEGEN_VERSION=3`: 3.1, no camera needed.)
+    let four = std::env::var_os("VICTORY_FRAMEGEN_VERSION").is_none_or(|v| v != "3");
+    let newest = offered.iter().position(|(_, name)| name.starts_with("4.")).filter(|_| four);
+    let provider = newest.or_else(|| choose(&offered)).map(|at| offered[at].clone());
+    if newest.is_some() {
+        PREPARE_V2.store(true, Relaxed);
+    }
+    ML_ACTIVE.store(newest.is_some(), Relaxed);
+    if provider.is_none() {
+        tracing::warn!(
+            "FidelityFX: no FSR 3.1 frame generation offered; the DLL's default is used, without the camera position it may want (the upscaler's dispatch has none)"
+        );
+    }
+    Ok(Api {
+        _library: library,
+        create,
+        destroy,
+        configure,
+        dispatch,
+        provider,
+    })
+}
+
+/// The frame generation versions offered for the device: ids and names.
+fn versions(query: Call, device: &ID3D12Device) -> Vec<(u64, String)> {
+    let mut count = 0u64;
+    let mut q = ffi::GetVersions {
+        header: ffi::Header::new(ffi::GET_VERSIONS),
+        create_kind: ffi::CREATE_FRAMEGENERATION,
+        device: device.as_raw(),
+        count: &mut count,
+        ids: null_mut(),
+        names: null_mut(),
+    };
+    // SAFETY: a version query naming the host device.
+    if unsafe { query(null_mut(), &mut q.header) } != ffi::OK || count == 0 {
+        return Vec::new();
+    }
+    let mut ids = vec![0u64; count as usize];
+    let mut names = vec![null::<c_char>(); count as usize];
+    (q.ids, q.names) = (ids.as_mut_ptr(), names.as_mut_ptr());
+    // SAFETY: as above, with room for `count` entries.
+    if unsafe { query(null_mut(), &mut q.header) } != ffi::OK {
+        return Vec::new();
+    }
+    ids.into_iter()
+        .zip(names)
+        .take(count as usize)
+        .filter(|(_, n)| !n.is_null())
+        // SAFETY: NUL-terminated names the DLL keeps.
+        .map(|(id, n)| {
+            (
+                id,
+                unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `3.1.6` → 6; any other version (`4.0.2`, `3.10.0`) → `None`.
+fn fsr_3_1_patch(name: &str) -> Option<u32> {
+    let name = name.trim();
+    let name = match name.get(..3) {
+        Some(head) if head.eq_ignore_ascii_case("fsr") => name[3..].trim_start(),
+        _ => name,
+    };
+    let name = name.strip_prefix(['v', 'V']).unwrap_or(name);
+    let patch = name.strip_prefix("3.1.")?;
+    let digits = patch.len() - patch.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    patch[..digits].parse().ok()
+}
+
+/// The newest FSR 3.1 frame generation offered: it works from the depth and
+/// motion vectors the upscaler has; FSR 4's wants the camera's position and
+/// axes too (read from the title's velocity pass, [`camera`]).
+fn choose(offered: &[(u64, String)]) -> Option<usize> {
+    offered
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, name))| fsr_3_1_patch(name).map(|patch| (patch, at)))
+        .max_by_key(|&(patch, _)| patch)
+        .map(|(_, at)| at)
+}
+
+/// The FFX surface format of a swap chain format.
+fn surface_format(format: DXGI_FORMAT) -> Option<u32> {
+    Some(match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
+        DXGI_FORMAT_R8G8B8A8_UNORM => 10,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 12,
+        DXGI_FORMAT_B8G8R8A8_UNORM => 14,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 15,
+        DXGI_FORMAT_R10G10B10A2_UNORM => 17,
+        _ => return None,
+    })
+}
+
+/// Frame generation's creation flags from the upscaler's (the same bits for
+/// motion vectors at display resolution, jitter cancellation, inverted and
+/// infinite depth) and the swap chain's format (scRGB is HDR).
+fn create_flags(upscaler: u32, format: DXGI_FORMAT) -> u32 {
+    let shared = ffi::DISPLAY_RESOLUTION_MOTION_VECTORS
+        | ffi::MOTION_VECTORS_JITTER_CANCELLATION
+        | ffi::DEPTH_INVERTED
+        | ffi::DEPTH_INFINITE;
+    let hdr = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        ffi::HIGH_DYNAMIC_RANGE
+    } else {
+        0
+    };
+    // Made able to run on async compute, so that the menu's switch
+    // (`live::FRAMEGEN_ASYNC`) can move generation there from one present to
+    // the next; with the switch off it runs in line as before.
+    (upscaler & shared) | hdr | ffi::ASYNC_WORKLOAD_SUPPORT
+}
+
+/// What a frame generation context is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    display: (u32, u32),
     format: u32,
+    flags: u32,
+    max_render: [u32; 2],
 }
 
-static FRAMEGEN: std::sync::Mutex<Framegen> = std::sync::Mutex::new(Framegen {
-    upscale_flags: 0,
-    max_render: [0; 2],
-    display: [0; 2],
-    format: 0,
-});
-static SWAP_CHAIN_CONTEXT: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-static SWAP_CHAIN: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-static CONTEXT: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-/// (27/11) FSR 3.1's providers (swap chain, frame generation) picked by hand on a card without FSR 4's
-/// frame generation; 0: the SDK's own pick.
-static FSR3: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// (27/11) Which frame generation runs: 3 (FSR 3.1) or 4 (FSR 4); 0 before its context is made.
-static KIND: AtomicU8 = AtomicU8::new(0);
-/// (27/11) F7: paused (each present the real frame only); the first prepare after it starts again resets.
-static PAUSED: AtomicBool = AtomicBool::new(false);
-static RESUMED: AtomicBool = AtomicBool::new(false);
-/// Set on the first failure: frame generation stays off for the run.
-static FAILED: AtomicBool = AtomicBool::new(false);
-/// The frame identifier of the next present.
-static FRAME: AtomicU64 = AtomicU64::new(0);
-/// The last frame prepared, plus one.
-static PREPARED: AtomicU64 = AtomicU64::new(0);
-
-/// The folder of the PC FSR DLL (`VICTORY_FSR_DLL`), where AMD's loader and
-/// frame generation DLL are looked for.
-fn dir() -> Option<std::path::PathBuf> {
-    let dll = std::path::PathBuf::from(std::env::var_os("VICTORY_FSR_DLL").filter(|p| !p.is_empty())?);
-    dll.parent().map(std::path::Path::to_path_buf)
+/// A frame generation context. The handle is boxed: its address is the
+/// generation callback's context.
+struct Generator {
+    handle: Box<*mut c_void>,
+    key: Key,
 }
 
-/// Whether `KLBF_FRAMEGEN=1` asks for frame generation, with the PC FSR
-/// redirect (`VICTORY_FSR_DLL`) to feed it.
-pub fn on() -> bool {
+impl Generator {
+    fn slot(&mut self) -> *mut *mut c_void {
+        &mut *self.handle
+    }
+}
+
+/// The swap chain as frame generation sees it.
+#[derive(Clone, Copy)]
+struct Display {
+    swap_chain: usize,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+}
+
+#[derive(Default)]
+struct State {
+    /// The swap chain context (boxed: its address is passed to every call).
+    swap: Option<Box<*mut c_void>>,
+    display: Option<Display>,
+    current: Option<Generator>,
+    /// Replaced contexts, with the frame they were replaced at: title lists
+    /// recorded before may still run their prepare passes, so they go a few
+    /// frames later.
+    retired: Vec<(Generator, u64)>,
+    /// A creation refused for this key is not asked again each frame.
+    refused: Option<Key>,
+    /// Generation ran for the last present.
+    was_on: bool,
+    /// The generation rectangle of the last present (the scene's viewport in
+    /// the composited buffer): the interpolation starts anew when it changes,
+    /// as its history is of another geometry.
+    rect: Option<[i32; 4]>,
+}
+
+// SAFETY: FFX context handles and a swap chain address, used under the lock.
+unsafe impl Send for State {}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title's reset (a camera cut), taken by the next generation.
+static RESET: AtomicBool = AtomicBool::new(false);
+/// The title frame (present number) of the last prepare, and prepares since
+/// the last present.
+static PREPARED_FOR: AtomicU64 = AtomicU64::new(0);
+static PREPARES: AtomicU64 = AtomicU64::new(0);
+/// The number of the last pass recorded.
+static PREPARE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The list with prepare pass `id` is being submitted. Lists are translated
+/// ahead of the presents before them: numbered by the present it was recorded
+/// at, a pass was put with another frame's picture (motion of one frame over
+/// the pixels of another), or two had one number.
+pub(crate) fn submitted_prepare(id: u64) {
+    PREPARED_FOR.store(id, Relaxed);
+    PREPARES.fetch_add(1, Relaxed);
+}
+/// The prepare pass is sent with the camera vectors (the DLL refused the
+/// first form).
+static PREPARE_V2: AtomicBool = AtomicBool::new(false);
+/// The generator is the driver's ML one (FSR 4.x): it wants the real camera.
+static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last present got a generated frame before it.
+static GENERATING: AtomicBool = AtomicBool::new(false);
+
+/// Whether frames are being generated now (the last present's decision):
+/// Anti-Lag 2's menu line shows it, and with `VICTORY_ANTILAG2_FG=0`
+/// Anti-Lag 2 steps aside while they are (`crate::antilag`).
+pub(crate) fn generating() -> bool {
+    GENERATING.load(Relaxed)
+}
+
+/// Whether the ML generator (FSR FG 4.x) is the one this run's prepare passes
+/// are for: only then is the title's camera read and given to `PrepareV2`
+/// (FSR 3.1 needs none of it).
+pub(crate) fn ml_active() -> bool {
+    ML_ACTIVE.load(Relaxed)
+}
+
+/// Whether the velocity pass's camera is taken this frame: the ML generator
+/// is live and generation is switched on (`crate::live::FRAMEGEN`).
+pub(crate) fn wanted_camera() -> bool {
+    ml_active() && crate::live::FRAMEGEN.get()
+}
+
+macro_rules! once {
+    ($level:ident, $($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::$level!($($arg)*));
+    }};
+}
+
+/// Every call on a frame generation context, one at a time: the prepare pass
+/// (a title thread, recording its list), the generation (inside the swap
+/// chain's `Present`, on the presenting thread, through [`generate`]),
+/// configuring, making and letting go. The SDK says these are not safe to
+/// run at once, and they are not: its backend appends the context's GPU jobs
+/// to one array without a lock, and a prepare beside a generation left a job
+/// without its pipeline (an access violation in the DLL reading it,
+/// play-20261128-001034 and -001000, a few seconds after the first prepare).
+/// Taken after `STATE` where both are, never held across `Present` (the
+/// generation takes it there).
+static CALLS: Mutex<()> = Mutex::new(());
+
+fn serialized<R>(f: impl FnOnce() -> R) -> R {
+    thread_local! {
+        /// This thread holds [`CALLS`] (FFX calling back into us from inside
+        /// a call of ours goes on without waiting for itself).
+        static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if HOLDING.get() {
+        return f();
+    }
+    let _one = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDING.set(true);
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            HOLDING.set(false);
+        }
+    }
+    let _release = Release;
+    f()
+}
+
+/// FFX's present asks for a generated frame: the title's reset goes with it,
+/// then the dispatch on the context the callback was given, never beside
+/// another call on it ([`CALLS`]).
+unsafe extern "C" fn generate(
+    params: *mut ffi::DispatchFrameGeneration,
+    context: *mut c_void,
+) -> u32 {
+    let Some(api) = API.get() else {
+        return ffi::NO_PROVIDER;
+    };
+    if params.is_null() || context.is_null() {
+        return ffi::PARAMETER;
+    }
+    serialized(|| {
+        // SAFETY: FFX passes its description; the context is a live
+        // Generator's handle slot (contexts are taken off the callback
+        // before they go).
+        unsafe {
+            if RESET.swap(false, Relaxed) {
+                (*params).reset = true;
+            }
+            (api.dispatch)(context.cast(), &raw mut (*params).header)
+        }
+    })
+}
+
+/// What the upscaler bridge has for a prepare pass: the textures as it gave
+/// them to the upscaler (host resources, the title's descriptions, FFX
+/// states) and the dispatch's values.
+pub struct PrepareInputs {
+    pub depth: Resource,
+    pub motion: Resource,
+    pub render_size: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    /// Milliseconds.
+    pub frame_time_ms: f32,
+    pub reset: bool,
+    pub near: f32,
+    pub far: f32,
+    /// Radians.
+    pub fov: f32,
+    pub meters: f32,
+    /// The upscaler context's creation flags and largest render size.
+    pub upscaler_flags: u32,
+    pub max_render: [u32; 2],
+}
+
+/// Records frame generation's prepare pass on the list the title's upscaling
+/// was just recorded on. False if it was not (frame generation off, no
+/// swap chain of FFX's yet, a refusal).
+pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) -> bool {
+    let Some(api) = API.get() else { return false };
+    if !crate::live::FRAMEGEN.get() {
+        return false;
+    }
+    let mut guard = state();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let Some(screen) = state.display else {
+        return false;
+    };
+    let Some(format) = surface_format(screen.format) else {
+        once!(
+            warn,
+            format = screen.format.0,
+            "FidelityFX frame generation: the swap chain's format is not one it takes"
+        );
+        return false;
+    };
+    let key = Key {
+        display: screen.size,
+        format,
+        flags: create_flags(inputs.upscaler_flags, screen.format),
+        max_render: inputs.max_render,
+    };
+    if state.current.as_ref().is_none_or(|g| g.key != key) {
+        if state.refused == Some(key) {
+            return false;
+        }
+        let frame = crate::queue::title_presents();
+        if let Some(old) = state.current.take() {
+            state.retired.push((old, frame));
+        }
+        match create_generator(api, key) {
+            Ok(g) => state.current = Some(g),
+            Err(code) => {
+                tracing::warn!(
+                    code,
+                    ?key,
+                    "FidelityFX refused the frame generation context: upscaling only"
+                );
+                state.refused = Some(key);
+                return false;
+            }
+        }
+    }
+    let Some(generator) = state.current.as_mut() else {
+        return false;
+    };
+    // (A number of the passes' own, one after the other as FFX wants them,
+    // under the state's lock. Which present a pass is for is known when its
+    // list is submitted: [`submitted_prepare`].)
+    let frame = PREPARE_ID.load(Relaxed) + 1;
+    let v1 = ffi::Prepare {
+        header: ffi::Header::new(ffi::PREPARE),
+        frame,
+        flags: 0,
+        list: list.commands().as_raw(),
+        render_size: inputs.render_size,
+        jitter: inputs.jitter,
+        motion_scale: inputs.motion_scale,
+        frame_time_ms: inputs.frame_time_ms,
+        reset: inputs.reset,
+        near: inputs.near,
+        far: inputs.far,
+        fov: inputs.fov,
+        meters: inputs.meters,
+        depth: inputs.depth,
+        motion: inputs.motion,
+    };
+    // FSR 4's ML generation wants the title's camera, read from the velocity
+    // pass while the title records its list (`camera::record`), so it is
+    // here if that pass ran before this upscale. Without a match the fixed
+    // camera stands in, exactly as before the pose was read.
+    let pose = if ml_active() {
+        let matched = camera::take_matching(inputs.render_size, inputs.jitter);
+        static MISSING: Mutex<camera::MissingCameraWarning> = Mutex::new(camera::MissingCameraWarning {
+            misses: 0,
+            warned: false,
+        });
+        if MISSING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(matched.is_some())
+        {
+            tracing::warn!(
+                upscales = camera::WARNING_AFTER_UPSCALES,
+                "FidelityFX frame generation: no camera from the title's velocity pass; the fixed camera stands in (the shader pair and the buffer layout were checked on one build of the title)"
+            );
+        }
+        if matched.is_some() {
+            once!(
+                info,
+                "FidelityFX frame generation: the camera comes from the title's velocity pass"
+            );
+        }
+        camera::or_fixed(matched)
+    } else {
+        camera::FIXED
+    };
+    let code = if PREPARE_V2.load(Relaxed) {
+        prepare_v2(api, generator, v1, pose)
+    } else {
+        let mut v1 = v1;
+        // SAFETY: a prepare description on a live context, recording on the
+        // title's open host list; the textures are held by that list.
+        let code = serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v1.header) });
+        if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
+            tracing::warn!(
+                code,
+                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with ones the title's upscaling does not give (fixed when its velocity pass has none), which may cost quality"
+            );
+            PREPARE_V2.store(true, Relaxed);
+            prepare_v2(api, generator, v1, pose)
+        } else {
+            code
+        }
+    };
+    if code != ffi::OK {
+        once!(
+            warn,
+            code,
+            "FidelityFX frame generation refused the prepare pass; frames are not generated"
+        );
+        return false;
+    }
+    if inputs.reset {
+        RESET.store(true, Relaxed);
+    }
+    PREPARE_ID.store(frame, Relaxed);
+    list.prepared(frame);
+    if frame.is_multiple_of(60) {
+        tracing::info!(
+            frame,
+            render = ?inputs.render_size,
+            jitter = ?inputs.jitter,
+            motion_scale = ?inputs.motion_scale,
+            frame_time_ms = inputs.frame_time_ms,
+            reset = inputs.reset,
+            near = inputs.near,
+            far = inputs.far,
+            fov = inputs.fov,
+            meters = inputs.meters,
+            v2 = PREPARE_V2.load(Relaxed),
+            camera = ?pose,
+            depth = ?inputs.depth.description,
+            motion = ?inputs.motion.description,
+            "FidelityFX frame generation: what a prepare pass is given"
+        );
+    }
+    once!(info, frame, render = ?inputs.render_size, display = ?screen.size, "FidelityFX frame generation: first prepare pass recorded");
+    true
+}
+
+fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare, pose: camera::Pose) -> u32 {
+    v1.header.kind = ffi::PREPARE_V2;
+    let mut v2 = ffi::PrepareV2 {
+        v1,
+        position: pose.position,
+        up: pose.up,
+        right: pose.right,
+        forward: pose.forward,
+    };
+    // SAFETY: as for the first form.
+    serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) })
+}
+
+fn create_generator(api: &Api, key: Key) -> Result<Generator, u32> {
+    let device = crate::host::host().ok_or(ffi::NO_PROVIDER)?.device.clone();
+    let attempt = |with_version: bool| -> Result<Generator, u32> {
+        let mut version = ffi::Version {
+            header: ffi::Header::new(ffi::CREATE_FRAMEGENERATION_VERSION),
+            version: ffi::FRAMEGENERATION_VERSION,
+        };
+        let mut provider = ffi::OverrideVersion {
+            header: ffi::Header::new(ffi::OVERRIDE_VERSION),
+            id: api.provider.as_ref().map_or(0, |(id, _)| *id),
+        };
+        let mut backend = ffi::Backend {
+            header: ffi::Header::new(ffi::BACKEND_DX12),
+            device: device.as_raw(),
+        };
+        let mut create = ffi::CreateFrameGeneration {
+            header: ffi::Header::new(ffi::CREATE_FRAMEGENERATION),
+            flags: key.flags,
+            display_size: [key.display.0, key.display.1],
+            max_render_size: key.max_render,
+            back_buffer_format: key.format,
+        };
+        create.header.next = &raw mut backend.header;
+        let mut last = &raw mut backend.header;
+        if api.provider.is_some() {
+            // SAFETY: `last` is a live description of this frame.
+            unsafe { (*last).next = &raw mut provider.header };
+            last = &raw mut provider.header;
+        }
+        if with_version {
+            // SAFETY: as above.
+            unsafe { (*last).next = &raw mut version.header };
+        }
+        let mut handle = Box::new(null_mut::<c_void>());
+        // SAFETY: a creation chain of live descriptions, read during the call.
+        let code = serialized(|| unsafe { (api.create)(&mut *handle, &mut create.header, null()) });
+        if code != ffi::OK {
+            return Err(code);
+        }
+        Ok(Generator { handle, key })
+    };
+    let made = attempt(true).or_else(|code| {
+        tracing::info!(
+            code,
+            "FidelityFX: frame generation refused its version description; asked again without"
+        );
+        attempt(false)
+    })?;
+    tracing::info!(
+        display = ?key.display,
+        max_render = ?key.max_render,
+        format = key.format,
+        flags = format_args!("{:#x}", key.flags),
+        provider = api.provider.as_ref().map_or("default", |(_, n)| n.as_str()),
+        "FidelityFX: frame generation context made"
+    );
+    Ok(made)
+}
+
+/// Turns a context's generation off and takes the callback off it (the swap
+/// chain then shows real frames only until another is configured).
+fn quiet(api: &Api, swap_chain: usize, generator: &mut Generator) {
+    let mut c = configuration(
+        swap_chain,
+        null_mut(),
+        false,
+        0,
+        ffi::Rect {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+        },
+    );
+    c.generate = None;
+    // SAFETY: a configuration of a live context.
+    let _ = serialized(|| unsafe { (api.configure)(generator.slot(), &mut c.header) });
+}
+
+/// `VICTORY_FRAMEGEN_DEBUG=1`: FFX's own debug view over each generated frame
+/// (its motion vectors, what it holds for uncovered, the pictures it makes the
+/// frame of) and marks where its history began anew.
+fn debug_flags() -> u32 {
+    const RESET_INDICATORS: u32 = 1 << 1;
+    const DEBUG_VIEW: u32 = 1 << 2;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_DEBUG").is_some_and(|v| v == "1")) {
+        RESET_INDICATORS | DEBUG_VIEW
+    } else {
+        0
+    }
+}
+
+/// HUD-less copies kept in turn: one per back buffer of the swap chain
+/// (`host::present::BUFFERS`), so the one a generation still reads is not
+/// written while that frame is in flight.
+const HUDLESS_SLOTS: usize = 3;
+
+/// Overlay textures kept in turn: rotating across three buffers prevents
+/// overwriting a UI texture that AMD's swap chain is still copying onto
+/// real/generated presents without stalling the pipeline every frame.
+const UI_SLOTS: usize = 3;
+
+fn configuration(
+    swap_chain: usize,
+    context: *mut c_void,
+    enabled: bool,
+    frame: u64,
+    rect: ffi::Rect,
+) -> ffi::ConfigureFrameGeneration {
+    ffi::ConfigureFrameGeneration {
+        header: ffi::Header::new(ffi::CONFIGURE_FRAMEGENERATION),
+        swap_chain: swap_chain as *mut c_void,
+        present_callback: None,
+        present_callback_context: null_mut(),
+        generate: Some(generate),
+        generate_context: context,
+        enabled,
+        // (Never async for a generator being turned off: `quiet`.)
+        allow_async: enabled && crate::live::FRAMEGEN_ASYNC.get(),
+        hudless: Resource::EMPTY,
+        flags: debug_flags(),
+        only_generated: false,
+        rect,
+        frame,
+    }
+}
+
+/// Whether a present of title frame `frame` gets a generated frame before it:
+/// switched on, a context, and a prepare pass recorded for it (or, the title
+/// recording ahead of what is shown, one since the last present).
+fn generates(
+    switched_on: bool,
+    has_context: bool,
+    prepared_for: u64,
+    prepares: u64,
+    frame: u64,
+) -> bool {
+    switched_on && has_context && (prepared_for == frame || prepares > 0)
+}
+
+/// The presented frame rate from the swap chain's statistics over
+/// `seconds`, if they are plausible for `real` frames: at least as many,
+/// at most four times as many.
+fn presented_rate(before: u32, after: u32, real: u32, seconds: f64) -> Option<f64> {
+    let shown = after.wrapping_sub(before);
+    (seconds > 0.0 && real > 0 && shown >= real && shown <= real * 4)
+        .then(|| f64::from(shown) / seconds)
+}
+
+/// The size frame generation's context is made for and the scene's rectangle
+/// in it (`generationRect`), in the FidelityFX input colour's pixels.
+///
+/// Our context is configured onto AMD's frame generation swap chain: the
+/// colour the runtime gives it is the composited back buffer of ours, which
+/// may be larger than the title's picture (the picture drawn at its own size
+/// in the middle of the window's buffers: [`crate::host::present::pillarbox`]).
+/// The SDK wants the input colour to match the context's display size and the
+/// rectangle to describe the scene in that input, so the context is made for
+/// the back buffer, and the bars are left out of the rectangle. Bars left in
+/// it, or a context made for the picture's size, made every generated frame
+/// black (iceboerg00/larp-amd PR #622, from its commit `a4d98c24`; the AMD
+/// FSR input colour requirements). The rectangle is also the one the
+/// interpolation runs in, and its change starts the interpolation anew.
+fn frame_geometry(
+    picture: (u32, u32),
+    proxy_display: Option<(u32, u32)>,
+    viewport: Option<D3D12_VIEWPORT>,
+) -> ((u32, u32), [i32; 4]) {
+    let display = proxy_display.unwrap_or(picture);
+    let [width, height] = [display.0 as i32, display.1 as i32];
+    let (Some(_), Some(vp)) = (proxy_display, viewport) else {
+        return (display, [0, 0, width, height]);
+    };
+    let x = (vp.TopLeftX.round() as i32).clamp(0, width);
+    let y = (vp.TopLeftY.round() as i32).clamp(0, height);
+    let right = ((vp.TopLeftX + vp.Width).round() as i32).clamp(x, width);
+    let bottom = ((vp.TopLeftY + vp.Height).round() as i32).clamp(y, height);
+    (display, [x, y, right - x, bottom - y])
+}
+
+/// Whether the HUD-less texture's dimensions match the context's input colour
+/// (`display`). [`Swap::hudless`] already places pillarboxed pictures into a
+/// buffer-sized texture with black bars around them, so only an actual size
+/// mismatch with the proxy display is discarded.
+fn hudless_matches_input(display: (u32, u32), hudless_size: (u32, u32)) -> bool {
+    hudless_size == display
+}
+
+/// Whether the frame generation context `made_for` the input colour `display`
+/// is the one this present's input needs: AMD's swap chain gives the runtime
+/// the composited back buffer, and a context made for another size makes the
+/// generated frames black (the first present after a resize sees a context
+/// made before it). A present that does not is shown as it is, and the next
+/// prepare makes a context for the size.
+fn inputs_match(made_for: (u32, u32), display: (u32, u32)) -> bool {
+    made_for == display
+}
+
+/// The presenter's part: the overlay's texture and the rate meter.
+pub(crate) struct Swap {
+    ui: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; UI_SLOTS],
+    ui_turn: usize,
+    /// The swap chain has a texture of ours to lay over the frames.
+    registered: bool,
+    since: Instant,
+    real: u32,
+    generated: u32,
+    statistics: Option<u32>,
+    rate: Option<crate::overlay::ui::Generation>,
+    /// Generated frames given a HUD-less picture since the last rate.
+    with_hudless: u32,
+    /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
+    /// and format, the title's picture where the presenter puts it. Two, one
+    /// a present in turn: on async compute FFX reads one while the next frame
+    /// fills the other.
+    hudless_full: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; HUDLESS_SLOTS],
+    hudless_turn: usize,
+    /// The title's movie bars, left out of the generation rectangle ([`Bars`]).
+    bars: Bars,
+}
+
+impl Swap {
+    /// Makes the swap chain through FFX in place of `CreateSwapChainForHwnd`;
+    /// `None` (said why) leaves it to the caller.
+    pub(crate) fn create(
+        factory: &IDXGIFactory2,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+        queue: &ID3D12CommandQueue,
+    ) -> Option<(Swap, IDXGISwapChain3)> {
+        let api = API.get()?;
+        let mut desc = *desc;
+        let attempt = |desc: &mut DXGI_SWAP_CHAIN_DESC1,
+                       with_version: bool|
+         -> Result<(Box<*mut c_void>, IDXGISwapChain4), u32> {
+            let mut raw: *mut c_void = null_mut();
+            let mut version = ffi::Version {
+                header: ffi::Header::new(ffi::SWAPCHAIN_VERSION),
+                version: ffi::SWAPCHAIN_DX12_VERSION,
+            };
+            let mut create = ffi::SwapChainForHwnd {
+                header: ffi::Header::new(ffi::SWAPCHAIN_FOR_HWND),
+                swap_chain: &mut raw,
+                hwnd: hwnd.0,
+                desc: (desc as *mut DXGI_SWAP_CHAIN_DESC1).cast(),
+                fullscreen: null_mut(),
+                factory: factory.as_raw(),
+                queue: queue.as_raw(),
+            };
+            if with_version {
+                create.header.next = &raw mut version.header;
+            }
+            let mut handle = Box::new(null_mut::<c_void>());
+            // SAFETY: a creation chain of live descriptions; the swap chain
+            // comes back with a reference that becomes ours.
+            let code = unsafe { (api.create)(&mut *handle, &mut create.header, null()) };
+            if code != ffi::OK || raw.is_null() {
+                return Err(code);
+            }
+            // SAFETY: the DLL's IDXGISwapChain4, with its reference.
+            Ok((handle, unsafe { IDXGISwapChain4::from_raw(raw) }))
+        };
+        let made = attempt(&mut desc, true).or_else(|code| {
+            tracing::info!(code, "FidelityFX: the frame generation swap chain refused its version description; asked again without");
+            attempt(&mut desc, false)
+        });
+        let (handle, swap_chain) = match made {
+            Ok(made) => made,
+            Err(code) => {
+                tracing::warn!(
+                    code,
+                    "FidelityFX did not make its frame generation swap chain: an ordinary one, upscaling only"
+                );
+                set_status(Status::Failed(format!(
+                    "the swap chain was refused (code {code})"
+                )));
+                return None;
+            }
+        };
+        let swap_chain = match swap_chain.cast::<IDXGISwapChain3>() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "FidelityFX's swap chain is not a swap chain 3: an ordinary one, upscaling only");
+                set_status(Status::Failed(e.to_string()));
+                return None;
+            }
+        };
+        *state() = Some(State {
+            swap: Some(handle),
+            display: Some(Display {
+                swap_chain: swap_chain.as_raw() as usize,
+                size: (desc.Width, desc.Height),
+                format: desc.Format,
+            }),
+            ..State::default()
+        });
+        set_status(Status::Ready);
+        tracing::info!(
+            width = desc.Width,
+            height = desc.Height,
+            format = desc.Format.0,
+            "FidelityFX: presenting through the frame generation swap chain (generation switches live: VICTORY_FSR_FRAMEGEN, the menu's Game settings)"
+        );
+        let now = Instant::now();
+        Some((
+            Swap {
+                ui: [None, None, None],
+                ui_turn: 0,
+                registered: false,
+                since: now,
+                real: 0,
+                generated: 0,
+                statistics: None,
+                rate: None,
+                with_hudless: 0,
+                hudless_full: [None, None, None],
+                hudless_turn: 0,
+                bars: Bars::default(),
+            },
+            swap_chain,
+        ))
+    }
+
+    /// Before the swap chain's buffers are made again: generation off, the
+    /// swap chain's presents done, the context retired (title lists may
+    /// still hold its prepare passes).
+    pub(crate) fn resizing(&mut self) {
+        // (The swap chain lets go of the overlay's texture before it goes.)
+        self.no_overlay();
+        if let Some(api) = API.get()
+            && let Some(state) = state().as_mut()
+        {
+            if let Some(display) = state.display.take()
+                && let Some(mut g) = state.current.take()
+            {
+                quiet(api, display.swap_chain, &mut g);
+                state.retired.push((g, crate::queue::title_presents()));
+            }
+            wait_for_presents(api, state);
+        }
+        GENERATING.store(false, Relaxed);
+        self.ui = [None, None, None];
+        self.ui_turn = 0;
+    }
+
+    /// The buffers were made again.
+    pub(crate) fn resized(
+        &mut self,
+        swap_chain: &IDXGISwapChain3,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        if let Some(state) = state().as_mut() {
+            state.display = Some(Display {
+                swap_chain: swap_chain.as_raw() as usize,
+                size,
+                format,
+            });
+            state.refused = None;
+        }
+    }
+
+    /// The state the overlay's texture is kept in between frames (and given
+    /// to FFX in).
+    pub(crate) const OVERLAY_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+    );
+
+    /// Has the overlay drawn (`draw`, if `showing`) into a texture of its
+    /// own, cleared, in [`Self::OVERLAY_STATE`], and gives it to the swap
+    /// chain to lay over every presented frame; nothing drawn, none.
+    ///
+    /// Rotates across [`UI_SLOTS`] textures so a texture given to a previous
+    /// present is not rewritten while AMD's swap chain may still be copying
+    /// it onto real/generated frames, avoiding both flicker and per-frame
+    /// present stalls. Presents are only drained if the overlay's size or
+    /// format changes while registered so replaced textures are never dropped
+    /// in flight.
+    pub(crate) fn overlay(
+        &mut self,
+        device: &ID3D12Device,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+        showing: bool,
+        draw: impl FnOnce(&ID3D12Resource) -> bool,
+    ) {
+        let texture = if showing {
+            self.ui_texture(device, size, format)
+        } else {
+            None
+        };
+        let drawn = texture.as_ref().is_some_and(draw);
+        let ui = match (&texture, surface_format(format)) {
+            (Some(t), Some(ffx_format)) if drawn => Resource {
+                resource: t.as_raw(),
+                description: [
+                    ffi::TEXTURE_2D,
+                    ffx_format,
+                    size.0,
+                    size.1,
+                    1,
+                    1,
+                    0,
+                    ffi::USAGE_RENDER_TARGET,
+                ],
+                state: ffi::STATE_PIXEL_COMPUTE_READ,
+            },
+            _ => Resource::EMPTY,
+        };
+        if !ui.resource.is_null() || self.registered {
+            self.register(ui);
+        }
+    }
+
+    /// Waits for the presents AMD's swap chain was given: what it draws
+    /// our textures over ([`Self::overlay`], retired contexts) has been made
+    /// before they are written again or let go.
+    fn drain_presents(&self) {
+        let Some(api) = API.get() else { return };
+        if let Some(state) = state().as_mut() {
+            wait_for_presents(api, state);
+        }
+    }
+
+    /// The overlay is drawn on the buffer itself this frame (no frame is
+    /// generated before it): the swap chain lays nothing over it.
+    pub(crate) fn no_overlay(&mut self) {
+        if self.registered {
+            self.register(Resource::EMPTY);
+        }
+    }
+
+    fn register(&mut self, ui: Resource) {
+        self.registered = !ui.resource.is_null();
+        let Some(api) = API.get() else { return };
+        let mut guard = state();
+        let Some(swap) = guard.as_mut().and_then(|s| s.swap.as_mut()) else {
+            return;
+        };
+        let mut register = ffi::RegisterUi {
+            header: ffi::Header::new(ffi::SWAPCHAIN_REGISTER_UI),
+            ui,
+            flags: ffi::UI_PREMULTIPLIED | ffi::UI_DOUBLE_BUFFERED,
+        };
+        // SAFETY: a configuration of the live swap chain context; the
+        // texture is ours and the swap chain copies it at the present.
+        let code = unsafe { (api.configure)(&mut **swap, &mut register.header) };
+        if code != ffi::OK {
+            once!(
+                warn,
+                code,
+                "FidelityFX: the overlay's texture was refused; the HUD and menu may not show with frame generation"
+            );
+        }
+    }
+
+    fn ui_texture(
+        &mut self,
+        device: &ID3D12Device,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Option<ID3D12Resource> {
+        let stale = self
+            .ui
+            .iter()
+            .flatten()
+            .any(|(_, s, f)| (*s, *f) != (size, format));
+        if stale {
+            if self.registered {
+                self.drain_presents();
+                self.registered = false;
+            }
+            self.ui = [None, None, None];
+            self.ui_turn = 0;
+        }
+        self.ui_turn = (self.ui_turn + 1) % UI_SLOTS;
+        if let Some((t, s, f)) = &self.ui[self.ui_turn]
+            && *s == size
+            && *f == format
+        {
+            return Some(t.clone());
+        }
+        self.ui[self.ui_turn] = None;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size.0),
+            Height: size.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a render target.
+        let made = unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                Self::OVERLAY_STATE,
+                None,
+                &mut texture,
+            )
+        };
+        if let Err(e) = made {
+            once!(warn, error = %e, "FidelityFX: no texture for the overlay; it is not shown with frame generation");
+            return None;
+        }
+        let texture = texture?;
+        self.ui[self.ui_turn] = Some((texture.clone(), size, format));
+        Some(texture)
+    }
+
+    /// Configures the present of title frame `frame`, whose picture is
+    /// `picture` of the window's buffers (`viewport` its place there when it
+    /// is not the whole buffer), with the HUD-less picture `hudless` (or
+    /// none: [`Self::hudless`]); retired contexts whose lists have run go
+    /// first (`settle`: waits for the card). Whether a frame is generated
+    /// before it.
+    ///
+    /// The context's input colour is the composited back buffer and the
+    /// generation rectangle is the scene's viewport in it ([`frame_geometry`]).
+    /// A present that cannot be generated for (generation off, no prepare
+    /// recorded for it, a context made for another input size) suspends AMD's
+    /// swap chain's generation, waiting for the presents it gave it before
+    /// this one, so it shows the title's own picture from now on instead of a
+    /// stale generated frame (iceboerg00/larp-amd PR #622).
+    pub(crate) fn before_present(
+        &mut self,
+        frame: u64,
+        picture: (u32, u32),
+        viewport: Option<D3D12_VIEWPORT>,
+        hudless: Resource,
+        settle: impl FnOnce(),
+    ) -> bool {
+        let Some(api) = API.get() else { return false };
+        let due = |state: &State| state.retired.iter().any(|(_, at)| frame >= at + 8);
+        if state().as_ref().is_some_and(due) {
+            // (Not under the lock: the title's threads take it to prepare.)
+            settle();
+        }
+        let mut guard = state();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        let Some(display) = state.display else {
+            return false;
+        };
+        if due(state) {
+            let (mut gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.retired)
+                .into_iter()
+                .partition(|(_, at)| frame >= at + 8);
+            state.retired = kept;
+            for (g, _) in &mut gone {
+                quiet(api, display.swap_chain, g);
+            }
+            wait_for_presents(api, state);
+            for (mut g, _) in gone {
+                // SAFETY: a context of ours that nothing records with or
+                // calls back into any more.
+                let code = serialized(|| unsafe { (api.destroy)(g.slot(), null()) });
+                tracing::info!(
+                    code,
+                    "FidelityFX: a frame generation context made for another size was let go"
+                );
+            }
+        }
+        // The composited buffer FFX is given now, and the scene in it: AMD's
+        // swap chain gives the runtime the back buffer, which the presenter
+        // made the window's size and put the picture in.
+        let (context_size, rect) = frame_geometry(picture, Some(display.size), viewport);
+        // The title's movie bars are no scene to generate ([`Bars`]).
+        let rect = without_bars(rect, self.bars.current);
+        let rect_changed = state.rect.is_some_and(|last| last != rect);
+        let prepares = PREPARES.swap(0, Relaxed);
+        let switched_on = crate::live::FRAMEGEN.get();
+        let mut on = generates(
+            switched_on,
+            state.current.is_some(),
+            if prepares > 0 { frame } else { u64::MAX },
+            prepares,
+            frame,
+        );
+        // A context made for another input colour size (a resize the first
+        // present after it sees before the next prepare made one) cannot
+        // generate for this input: it goes, and this present is shown as it
+        // is rather than with black generated frames, until the next prepare
+        // makes one for the size ([`inputs_match`]).
+        if on
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|g| !inputs_match(g.key.display, context_size))
+        {
+            if let Some(mut g) = state.current.take() {
+                if state.was_on {
+                    quiet(api, display.swap_chain, &mut g);
+                    wait_for_presents(api, state);
+                }
+                state.retired.push((g, frame));
+            }
+            once!(
+                info,
+                context = ?context_size,
+                "FidelityFX frame generation: the context was made for another input size; this frame is shown as it is, and the next prepare makes a context for the size"
+            );
+            on = false;
+        }
+        if !on {
+            if state.was_on {
+                // Generation stops on AMD's swap chain before a frame it
+                // cannot be prepared for is presented: configure the context
+                // off its callbacks and wait for the presents it gave it, so
+                // no generated frame of ours is shown over the title's own.
+                if let Some(mut g) = state.current.take() {
+                    quiet(api, display.swap_chain, &mut g);
+                    state.current = Some(g);
+                }
+                wait_for_presents(api, state);
+                once!(
+                    info,
+                    "FidelityFX frame generation: generation suspended where a frame cannot be prepared for it; the title's picture is presented as it is"
+                );
+            }
+            state.was_on = false;
+            state.rect = None;
+            GENERATING.store(false, Relaxed);
+            return false;
+        }
+        // The number of the pass that was submitted for this present.
+        let id = PREPARED_FOR.load(Relaxed);
+        if !state.was_on {
+            // History from before the pause is stale.
+            RESET.store(true, Relaxed);
+            if ml_active() {
+                // So is any camera recorded since the last prepare pass.
+                camera::clear();
+            }
+        }
+        if rect_changed {
+            // The interpolation's history is of another geometry: the bars
+            // around the scene moved (another window or picture size).
+            RESET.store(true, Relaxed);
+            once!(
+                info,
+                ?rect,
+                "FidelityFX frame generation: the generation rectangle changed; the interpolation starts anew"
+            );
+        }
+        // `Swap::hudless` already pads pillarboxed pictures into a buffer-sized
+        // texture with black bars around them; only drop it if the texture
+        // dimensions do not match the proxy's input display size.
+        let hudless_size = (hudless.description[2], hudless.description[3]);
+        let hudless = if hudless.resource.is_null()
+            || hudless_matches_input(context_size, hudless_size)
+        {
+            hudless
+        } else {
+            once!(
+                info,
+                display = ?context_size,
+                hudless = ?hudless_size,
+                "FidelityFX frame generation: HUD-less texture size does not match proxy input; skipping HUD-less input"
+            );
+            Resource::EMPTY
+        };
+        self.with_hudless += u32::from(!hudless.resource.is_null());
+        state.was_on = true;
+        state.rect = Some(rect);
+        let Some(g) = state.current.as_mut() else {
+            state.was_on = false;
+            state.rect = None;
+            GENERATING.store(false, Relaxed);
+            return false;
+        };
+        let context = (&mut *g.handle as *mut *mut c_void).cast::<c_void>();
+        let rect = ffi::Rect {
+            left: rect[0],
+            top: rect[1],
+            width: rect[2],
+            height: rect[3],
+        };
+        let mut c = configuration(display.swap_chain, context, true, id, rect);
+        c.hudless = hudless;
+        // SAFETY: a configuration of a live context; the callback's context
+        // is its handle slot, which lives as long as it.
+        let code = serialized(|| unsafe { (api.configure)(g.slot(), &mut c.header) });
+        if code != ffi::OK {
+            once!(
+                warn,
+                code,
+                "FidelityFX refused the frame generation configuration; frames are not generated"
+            );
+            state.was_on = false;
+            state.rect = None;
+            GENERATING.store(false, Relaxed);
+            return false;
+        }
+        GENERATING.store(true, Relaxed);
+        true
+    }
+
+    /// After the present: counts it (and, generating, the frame before it)
+    /// and every second reads how many the swap chain presented.
+    pub(crate) fn after_present(&mut self, swap_chain: &IDXGISwapChain3, generated: bool) {
+        self.real += 1;
+        self.generated += u32::from(generated);
+        let seconds = self.since.elapsed().as_secs_f64();
+        if seconds < 1.0 {
+            return;
+        }
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: a plain query of our swap chain.
+        let count = unsafe { swap_chain.GetFrameStatistics(&mut stats) }
+            .ok()
+            .map(|()| stats.PresentCount);
+        let measured = match (self.statistics, count) {
+            (Some(before), Some(after)) => presented_rate(before, after, self.real, seconds),
+            _ => None,
+        };
+        let real_fps = f64::from(self.real) / seconds;
+        let share = f64::from(self.generated) / f64::from(self.real.max(1));
+        let hudless = f64::from(self.with_hudless) / f64::from(self.generated.max(1));
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        if self.generated > 0 && LINES.fetch_add(1, Relaxed).is_multiple_of(10) {
+            tracing::info!(
+                "FidelityFX frame generation: {} of {} frames generated, {} of them with the HUD-less picture",
+                self.generated,
+                self.real,
+                self.with_hudless
+            );
+        }
+        self.rate = (self.generated > 0 || crate::live::FRAMEGEN.get()).then(|| {
+            crate::overlay::ui::Generation {
+                presented_fps: measured.unwrap_or(real_fps * (1.0 + share)),
+                real_fps,
+                measured: measured.is_some(),
+                share,
+                hudless,
+            }
+        });
+        (self.since, self.real, self.generated, self.statistics) = (Instant::now(), 0, 0, count);
+        self.with_hudless = 0;
+    }
+
+    /// This present's HUD-less picture: the copy taken on the title's list
+    /// before its UI composite ([`capture_hudless`]), if one was taken since
+    /// the last present and is of the picture's size, put where the picture
+    /// goes in the buffer (`at`, borderless; black around it as on the
+    /// buffer). Recorded on the presenter's `list`, which runs after the
+    /// title's lists and before the present; none (empty) otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hudless(
+        &mut self,
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        picture: (u32, u32),
+        at: Option<(u32, u32)>,
+        buffer: (u32, u32),
+        format: DXGI_FORMAT,
+        base: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    ) -> Resource {
+        let captured = CAPTURES.swap(0, Relaxed) != 0;
+        if !hudless_on() {
+            return Resource::EMPTY;
+        }
+        let Some(ffx_format) = surface_format(format) else {
+            return Resource::EMPTY;
+        };
+        // (Without a place in the buffer the picture is the buffer.)
+        let fits = |size: (u32, u32)| size == picture && (at.is_some() || picture == buffer);
+        // Series S lays its UI on a display plane of its own over the
+        // picture (the presenter composes the two): the base plane is the
+        // picture without the UI, every frame. Otherwise, the copy taken
+        // before the title's UI composite ([`capture_hudless`]).
+        let base = base.filter(|(t, _)| {
+            // SAFETY: a plain query of a live texture.
+            let d = unsafe { t.GetDesc() };
+            fits((d.Width as u32, d.Height))
+                && family(d.Format.0).is_some()
+                && family(d.Format.0) == family(format.0)
+        });
+        let (title, size, from_state) = if let Some((t, state)) = base {
+            once!(info, ?picture, "FidelityFX frame generation: the HUD-less picture is the base display plane (the UI is on the overlay plane)");
+            (t.clone(), picture, state)
+        } else {
+            if !captured {
+                return Resource::EMPTY;
+            }
+            let title = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some((title, size, _)) = title.filter(|(_, size, _)| fits(*size)) else {
+                return Resource::EMPTY;
+            };
+            (title, size, D3D12_RESOURCE_STATE_COMMON)
+        };
+        self.hudless_turn = (self.hudless_turn + 1) % HUDLESS_SLOTS;
+        let slot = &mut self.hudless_full[self.hudless_turn];
+        if slot.as_ref().is_none_or(|(_, s, f)| (*s, *f) != (buffer, format)) {
+            *slot = texture(&host.device, buffer, format, Self::HUDLESS_STATE, true)
+                .map(|t| (t, buffer, format));
+        }
+        let Some((full, ..)) = &*slot else {
+            return Resource::EMPTY;
+        };
+        list.keep(&title);
+        list.keep(full);
+        let read = Self::HUDLESS_STATE;
+        let l = &list.list;
+        // SAFETY: an open list; our two textures, the title's copy kept in
+        // the common state between uses and ours in `read`.
+        unsafe {
+            if from_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &title,
+                    from_state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            match at {
+                Some((x, y)) => {
+                    // Black around the picture, as the buffer has it.
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        read,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    l.ClearRenderTargetView(
+                        host.rtv(Some(full), None),
+                        &[0.0, 0.0, 0.0, 1.0],
+                        None,
+                    );
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(full),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&title),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    l.CopyTextureRegion(&to, x, y, 0, &from, None);
+                }
+                None => {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        read,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    l.CopyResource(full, &title);
+                }
+            }
+            l.ResourceBarrier(&[crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            if from_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &title,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    from_state,
+                )]);
+            }
+        }
+        once!(info, picture = ?size, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
+        Resource {
+            resource: full.as_raw(),
+            description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
+            state: ffi::STATE_COMPUTE_READ,
+        }
+    }
+
+    /// Watches the presented frame `back` (the composited buffer, in the
+    /// copy-destination state the presenter leaves it in) for the title's
+    /// movie bars, the picture being `picture` (x, y, width, height) of it
+    /// ([`Bars`]). Recorded on the presenter's `list` while generation is on.
+    pub(crate) fn watch_bars(
+        &mut self,
+        host: &crate::host::Host,
+        list: &crate::host::HostList,
+        back: &ID3D12Resource,
+        picture: (u32, u32, u32, u32),
+    ) {
+        if bars_on() && crate::live::FRAMEGEN.get() {
+            self.bars.watch(&host.device, list, back, picture);
+        } else {
+            self.bars.current = 0;
+        }
+    }
+
+    /// The HUD-less picture's state between uses: read by compute shaders
+    /// only. With generation on async compute FFX moves it on a compute list,
+    /// where a state with pixel-shader reads in it is an invalid call (the
+    /// device went at the first such present).
+    const HUDLESS_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    /// The rates for the overlay.
+    pub(crate) fn rate(&self) -> Option<crate::overlay::ui::Generation> {
+        self.rate
+    }
+}
+
+/// The HUD-less picture (`VICTORY_FRAMEGEN_HUDLESS`, on unless `0`; only
+/// with frame generation asked for): the title's picture as it is right
+/// before its UI composite, given to FFX with each generated frame so that
+/// the UI's pixels are kept out of interpolation.
+///
+/// The title draws its HUD (Scaleform) into a target of its own, cleared
+/// each frame, then lays it over the finished picture with one triangle over
+/// the screen of the programs `sga_dr_vs_pos_color_tex` and `default_ps_tex`
+/// into the picture it presents (capture-1, lists 332-337: the TAA2 spatial
+/// upscale writes #66, the UI goes into #3947, `337:14` composites #3947
+/// over #66). Before the first such draw of a frame whose target is the
+/// presented picture's size and format, the target is copied on the title's
+/// list ([`capture_hudless`]); the presenter puts the copy where the picture
+/// goes in the buffer ([`Swap::hudless`]). A frame without it (menus,
+/// another composite) has none, as before.
+pub(crate) fn hudless_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("KLBF_FRAMEGEN").is_some_and(|v| v == "1");
-        let on = asked && dir().is_some();
-        if asked && !on {
-            tracing::warn!("frame generation off: KLBF_FRAMEGEN=1 needs VICTORY_FSR_DLL (AMD's signed FidelityFX DLLs)");
-        } else if on {
-            tracing::info!("frame generation asked (KLBF_FRAMEGEN=1; AMD recommends a base of 60 fps)");
+        let possible = asked() || API.get().is_some() || crate::dlss::fg_requested() || crate::dlss::fg_ready();
+        let on = possible && hudless_switch(std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref());
+        if possible {
+            tracing::info!(on, "frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS)");
         }
         on
     })
 }
 
-/// AMD's loader, with the upscaler and the frame generation build beside it
-/// loaded by full path first (so the loader finds them without a search
-/// path change). `None` (logged once) without them.
-fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| {
-        let dir = dir()?;
-        let load = |name: &str| -> Option<windows::Win32::Foundation::HMODULE> {
-            let path = std::path::absolute(dir.join(name)).ok()?;
-            let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
-            wide.push(0);
-            // SAFETY: a NUL-terminated full path; the SDK's own folder and
-            // System32 only, never the current folder.
-            unsafe {
-                LoadLibraryExW(
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-            }
-            .ok()
-        };
-        let _ = load("amd_fidelityfx_upscaler_dx12.dll");
-        let _ = load("amd_fidelityfx_framegeneration_dx12.dll");
-        let Some(loader) = load("amd_fidelityfx_loader_dx12.dll") else {
-            tracing::warn!(dir = %dir.display(), "frame generation off: no amd_fidelityfx_loader_dx12.dll there");
-            return None;
-        };
-        let get = |name: &[u8]| {
-            // SAFETY: a loaded module and a NUL-terminated name.
-            unsafe { GetProcAddress(loader, PCSTR(name.as_ptr())) }
-        };
-        // SAFETY: the SDK's exports, of these signatures (`ffx_api.h`).
-        unsafe {
-            Some(Api {
-                create: std::mem::transmute::<_, Create>(get(b"ffxCreateContext\0")?),
-                configure: std::mem::transmute::<_, Call>(get(b"ffxConfigure\0")?),
-                dispatch: std::mem::transmute::<_, Call>(get(b"ffxDispatch\0")?),
-                destroy: std::mem::transmute::<_, Call>(get(b"ffxDestroyContext\0")?),
-                query: std::mem::transmute::<_, Call>(get(b"ffxQuery\0")?),
-            })
-        }
+fn hudless_switch(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// Movie bars left out of the generation rectangle (`VICTORY_FRAMEGEN_BARS`,
+/// on unless `0`).
+///
+/// The title letterboxes its cutscenes with black bars its UI composite draws
+/// (on Series S, the UI plane), so the HUD-less picture has scene and then
+/// black where the shown frame has bars, and interpolation pulled that scene
+/// into the bars of the generated frames: a smeared strip in the bottom bar
+/// wherever something moved. AMD's `generationRect` is meant for movie bars.
+/// The presented frame is copied to a readback buffer every [`BAR_EVERY`]
+/// presents and read [`BAR_SLOTS`] copies later (long done); the rows black
+/// at both the top and the bottom of the picture are the bars, and the
+/// generation rectangle leaves them out ([`without_bars`]). Fewer bars apply
+/// at once (the scene is there), more only when two readings agree; an all
+/// black frame (a fade) changes nothing.
+pub(crate) fn bars_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = hudless_switch(std::env::var("VICTORY_FRAMEGEN_BARS").ok().as_deref());
+        tracing::info!(on, "frame generation: movie bars left out of the generation rectangle (VICTORY_FRAMEGEN_BARS)");
+        on
     })
-    .as_ref()
 }
 
-/// (27/11) The frame generation provider the SDK picked (`ffxQueryGetProviderVersion`, type 5): FSR 3.1
-/// frame generation outside RDNA 4, ML frame generation 4.0 on it. Logged once per context.
-fn log_provider(api: &Api) {
-    #[repr(C)]
-    struct ProviderVersion {
-        ty: u64,
-        next: *mut std::ffi::c_void,
-        id: u64,
-        name: *const std::ffi::c_char,
+const BAR_SLOTS: usize = 3;
+const BAR_EVERY: u32 = 4;
+
+/// One copy of a presented frame for [`Bars`].
+struct BarCopy {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    format: DXGI_FORMAT,
+    /// The picture in the frame: x, y, width, height.
+    picture: (u32, u32, u32, u32),
+    filled: bool,
+}
+
+/// The title's movie bars in the presented frames ([`bars_on`]).
+#[derive(Default)]
+pub(crate) struct Bars {
+    copies: [Option<BarCopy>; BAR_SLOTS],
+    turn: usize,
+    presents: u32,
+    /// More bars seen once, taken when seen again.
+    candidate: Option<u32>,
+    /// The rows of bars at the top and at the bottom of the picture now left
+    /// out of the generation rectangle.
+    pub(crate) current: u32,
+}
+
+impl Bars {
+    fn watch(
+        &mut self,
+        device: &ID3D12Device,
+        list: &crate::host::HostList,
+        back: &ID3D12Resource,
+        picture: (u32, u32, u32, u32),
+    ) {
+        self.presents = self.presents.wrapping_add(1);
+        if self.presents % BAR_EVERY != 0 {
+            return;
+        }
+        self.turn = (self.turn + 1) % BAR_SLOTS;
+        // The oldest copy, read before it is written again.
+        if let Some(copy) = self.copies[self.turn].as_mut().filter(|c| c.filled) {
+            copy.filled = false;
+            let height = copy.picture.3;
+            if let Some(measured) = copy.measure() {
+                self.decide(measured, height);
+            }
+        }
+        // SAFETY: a plain query of a live texture.
+        let desc = unsafe { back.GetDesc() };
+        if black_test(desc.Format).is_none() {
+            once!(
+                info,
+                format = desc.Format.0,
+                "FidelityFX frame generation: movie bars not watched in this buffer format"
+            );
+            return;
+        }
+        let slot = &mut self.copies[self.turn];
+        let fits = |c: &BarCopy| {
+            c.format == desc.Format
+                && u64::from(c.footprint.Footprint.Width) == desc.Width
+                && c.footprint.Footprint.Height == desc.Height
+        };
+        if !slot.as_ref().is_some_and(fits) {
+            *slot = BarCopy::new(device, &desc);
+        }
+        let Some(copy) = slot.as_mut() else { return };
+        copy.picture = picture;
+        list.keep(&copy.buffer);
+        list.keep(back);
+        let l = &list.list;
+        // SAFETY: an open list; the presenter's buffer in the copy-destination
+        // state it leaves it in, our readback buffer.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&copy.buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: copy.footprint,
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            l.ResourceBarrier(&[crate::host::transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+        copy.filled = true;
     }
-    let mut q = ProviderVersion { ty: GET_PROVIDER_VERSION, next: std::ptr::null_mut(), id: 0, name: std::ptr::null() };
-    // SAFETY: the SDK's call on a context it made, with a description of ours that outlives it.
-    let r = unsafe { (api.query)(CONTEXT.as_ptr(), (&raw mut q).cast::<Header>()) };
-    if r == OK && !q.name.is_null() {
-        // SAFETY: a NUL-terminated name the SDK keeps.
-        let name = unsafe { std::ffi::CStr::from_ptr(q.name) }.to_string_lossy();
-        tracing::info!("frame generation: {name}");
-        KIND.store(kind_of(&name), Ordering::Relaxed);
-    } else {
-        tracing::info!(r, "frame generation: no provider version");
-        if FSR3[1].load(Ordering::Relaxed) != 0 {
-            KIND.store(3, Ordering::Relaxed);
+
+    /// Takes a reading: the black rows at the top and the bottom of a
+    /// picture `height` rows high.
+    fn decide(&mut self, (top, bottom): (u32, u32), height: u32) {
+        once!(
+            info,
+            top,
+            bottom,
+            height,
+            "FidelityFX frame generation: movie bars watched (first reading of the black rows)"
+        );
+        if let Some(bars) = bars_from(top, bottom, height) {
+            let before = self.current;
+            if bars + 2 < self.current || (bars == 0 && self.current != 0) {
+                // Fewer bars: the scene is there now.
+                self.current = bars;
+                self.candidate = None;
+            } else if bars > self.current + 2 {
+                match self.candidate {
+                    Some(seen) if seen.abs_diff(bars) <= 2 => {
+                        self.current = seen.min(bars);
+                        self.candidate = None;
+                    }
+                    _ => self.candidate = Some(bars),
+                }
+            } else {
+                self.candidate = None;
+            }
+            if self.current != before {
+                tracing::info!(
+                    rows = self.current,
+                    height,
+                    "FidelityFX frame generation: movie bars at the top and bottom of the picture, left out of the generation rectangle"
+                );
+            }
         }
     }
 }
 
-/// 3 or 4 from a provider's version name ("3.1.5", "FSR 4.0.2"); 0 for anything else.
-fn kind_of(name: &str) -> u8 {
-    match name.chars().find(char::is_ascii_digit) {
-        Some('3') => 3,
-        Some('4') => 4,
-        _ => 0,
-    }
-}
-
-/// The providers the SDK offers for `effect` (a create description type), on `device` (null: its
-/// built-in ones only): (id, version name). Empty if it cannot say.
-fn versions(api: &Api, effect: u64, device: *mut std::ffi::c_void) -> Vec<(u64, String)> {
-    #[repr(C)]
-    struct GetVersions {
-        header: Header,
-        effect: u64,
-        device: *mut std::ffi::c_void,
-        count: *mut u64,
-        ids: *mut u64,
-        names: *mut *const std::ffi::c_char,
-    }
-    let mut count = 0u64;
-    let mut q = GetVersions {
-        header: header(GET_VERSIONS),
-        effect,
-        device,
-        count: &raw mut count,
-        ids: std::ptr::null_mut(),
-        names: std::ptr::null_mut(),
-    };
-    // SAFETY: a null context asks for the versions; the count, then arrays of that many, outlive both calls.
-    if unsafe { (api.query)(std::ptr::null_mut(), &raw const q.header) } != OK || !(1..=64).contains(&count) {
-        return Vec::new();
-    }
-    let mut ids = vec![0u64; count as usize];
-    let mut names: Vec<*const std::ffi::c_char> = vec![std::ptr::null(); count as usize];
-    (q.ids, q.names) = (ids.as_mut_ptr(), names.as_mut_ptr());
-    // SAFETY: as above, with room for `count` answers.
-    if unsafe { (api.query)(std::ptr::null_mut(), &raw const q.header) } != OK {
-        return Vec::new();
-    }
-    let n = (count as usize).min(ids.len());
-    ids.into_iter()
-        .zip(names)
-        .take(n)
-        .filter(|&(id, name)| id != 0 && !name.is_null())
-        // SAFETY: NUL-terminated names the SDK keeps.
-        .map(|(id, name)| (id, unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned()))
-        .collect()
-}
-
-/// The first FSR 3 provider of the lists, when the card's own list (`on_card`) has no FSR 4 one: `None`
-/// (the SDK's own pick) on RX 9000, or when the SDK could not say what the card offers.
-fn fsr3_of(on_card: &[(u64, String)], built_in: &[(u64, String)]) -> Option<u64> {
-    if on_card.is_empty() || on_card.iter().any(|v| kind_of(&v.1) == 4) {
+/// The bars a reading of `top` and `bottom` black rows in a picture
+/// `height` rows high says: the lesser of the two (the title's bars are
+/// even; a dark scene can make one side look larger), none under 1 % of the
+/// height or over a quarter of it, `None` (no change) for an all black frame.
+fn bars_from(top: u32, bottom: u32, height: u32) -> Option<u32> {
+    if height == 0 || top.saturating_add(bottom) >= height {
         return None;
     }
-    built_in.iter().chain(on_card).find(|v| kind_of(&v.1) == 3).map(|v| v.0)
+    let bars = top.min(bottom);
+    Some(if bars >= (height / 100).max(4) && bars <= height / 4 {
+        bars
+    } else {
+        0
+    })
 }
 
-/// (27/11) On a card without FSR 4's frame generation (before RX 9000): FSR 3.1's swap chain and frame
-/// generation, picked by hand, so frame generation runs there too; noted in [`FSR3`].
-fn fsr3_providers(api: &Api, device: *mut std::ffi::c_void) {
-    let null = std::ptr::null_mut();
-    let generator = fsr3_of(&versions(api, CREATE_FRAMEGEN, device), &versions(api, CREATE_FRAMEGEN, null));
-    let swap_chain = generator.and_then(|_| {
-        let built_in = versions(api, CREATE_SWAP_CHAIN_FOR_HWND, null);
-        let on_card = versions(api, CREATE_SWAP_CHAIN_FOR_HWND, device);
-        built_in.iter().chain(&on_card).find(|v| kind_of(&v.1) == 3).map(|v| v.0)
-    });
-    if let (Some(g), Some(s)) = (generator, swap_chain) {
-        tracing::info!("frame generation: no FSR 4 frame generation on this card (RX 9000 only); FSR 3.1's instead");
-        FSR3[0].store(s, Ordering::Relaxed);
-        FSR3[1].store(g, Ordering::Relaxed);
+/// The generation rectangle `rect` (x, y, width, height) without `bars` rows
+/// at its top and bottom (unchanged if that would leave too little).
+fn without_bars(rect: [i32; 4], bars: u32) -> [i32; 4] {
+    let bars = i32::try_from(bars).unwrap_or(0);
+    if bars <= 0 || rect[3] <= bars * 2 + 16 {
+        return rect;
+    }
+    [rect[0], rect[1] + bars, rect[2], rect[3] - bars * 2]
+}
+
+/// The pixel size and the near-black test of a presented frame's format.
+fn black_test(format: DXGI_FORMAT) -> Option<(usize, fn(&[u8]) -> bool)> {
+    fn bytes8(p: &[u8]) -> bool {
+        p[0] <= 3 && p[1] <= 3 && p[2] <= 3
+    }
+    fn bits10(p: &[u8]) -> bool {
+        let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        (v & 0x3ff) <= 12 && ((v >> 10) & 0x3ff) <= 12 && ((v >> 20) & 0x3ff) <= 12
+    }
+    fn half16(p: &[u8]) -> bool {
+        (0..3).all(|i| u16::from_le_bytes([p[2 * i], p[2 * i + 1]]) & 0x7fff < 0x1400)
+    }
+    match format {
+        // (AMD's swap chain makes its buffers typeless, for views of either kind.)
+        DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8X8_UNORM => Some((4, bytes8)),
+        DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => Some((4, bits10)),
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Some((8, half16)),
+        _ => None,
     }
 }
 
-/// `ffxOverrideVersion`: the provider to use.
-#[repr(C)]
-struct Override {
-    header: Header,
-    id: u64,
-}
-
-/// (27/11) Which frame generation runs: 3 (FSR 3.1), 4 (FSR 4), 0 not yet known.
-pub fn kind() -> u8 {
-    KIND.load(Ordering::Relaxed)
-}
-
-/// (27/11) Whether F7 paused frame generation (never during a bench run: it runs as set).
-pub fn paused() -> bool {
-    PAUSED.load(Ordering::Relaxed) && !crate::klbf_bench::active()
-}
-
-/// (27/11) F7: frame generation paused, or started again (its history reset). `false` (the key is not
-/// ours) when no frame generation swap chain presents.
-pub fn toggle() -> bool {
-    if SWAP_CHAIN.load(Ordering::Acquire).is_null() || FAILED.load(Ordering::Relaxed) {
-        return false;
+impl BarCopy {
+    fn new(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<BarCopy> {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: outputs for one subresource of a texture's description;
+        // a plain creation.
+        unsafe {
+            device.GetCopyableFootprints(
+                desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            );
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_READBACK,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: total,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        Some(BarCopy {
+            buffer: buffer?,
+            footprint,
+            format: desc.Format,
+            picture: (0, 0, 0, 0),
+            filled: false,
+        })
     }
-    let paused = !PAUSED.fetch_xor(true, Ordering::Relaxed);
-    if !paused {
-        RESUMED.store(true, Ordering::Relaxed);
+
+    /// The black rows at the top and the bottom of the picture, a row being
+    /// black where every one of some 160 points across it is.
+    fn measure(&self) -> Option<(u32, u32)> {
+        let (size, black) = black_test(self.format)?;
+        let f = self.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let (x, y) = (self.picture.0.min(f.Width), self.picture.1.min(f.Height));
+        let width = self.picture.2.min(f.Width - x);
+        let height = self.picture.3.min(f.Height - y);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let total = pitch * f.Height as usize;
+        let mut data = null_mut();
+        // SAFETY: our readback buffer, whose copy is long done; mapped for
+        // reading only while the bytes are looked at.
+        let bytes = unsafe {
+            self.buffer.Map(0, None, Some(&mut data)).ok()?;
+            std::slice::from_raw_parts(data.cast::<u8>(), total)
+        };
+        let step = (width / 160).max(1) as usize;
+        // A row of the bars, the title's prompts on them aside (its "skip"
+        // button, a few words): at most one sample in eight lit. Counting
+        // them as scene made the bars come and go with a pulsing prompt,
+        // each change a new start for the generation.
+        let row_black = |row: u32| {
+            let start = row as usize * pitch + x as usize * size;
+            let (mut seen, mut lit) = (0usize, 0usize);
+            for i in (0..width as usize).step_by(step) {
+                seen += 1;
+                if !bytes
+                    .get(start + i * size..start + (i + 1) * size)
+                    .is_some_and(black)
+                {
+                    lit += 1;
+                }
+            }
+            lit * 8 <= seen
+        };
+        let top = (y..y + height).take_while(|&r| row_black(r)).count() as u32;
+        let bottom = (y..y + height).rev().take_while(|&r| row_black(r)).count() as u32;
+        // SAFETY: as mapped above; nothing written.
+        unsafe { self.buffer.Unmap(0, None) };
+        Some((top, bottom))
     }
-    tracing::info!(paused, "F7: frame generation {}", if paused { "paused" } else { "on again" });
-    true
 }
 
-/// The upscale context's flags and largest render size, for the frame
-/// generation context (the motion vector and depth bits are at the same
-/// positions in both; HDR is the back buffer's, not the upscale input's).
-pub fn upscale_context(flags: u32, max_render: [u32; 2]) {
-    if !on() {
-        return;
-    }
-    let mut fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
-    fg.upscale_flags = flags;
-    fg.max_render = max_render;
+/// A program of the title's UI composite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiPart {
+    Vertex,
+    Pixel,
 }
 
-/// The FfxApiSurfaceFormat of a swap chain format.
-fn surface_format(dxgi: i32) -> u32 {
-    match dxgi {
-        28 => 10,
-        87 => 14,
-        24 => 17,
-        10 => 4,
-        _ => 0,
-    }
+/// The UI composite's programs, by the names in their containers.
+const UI_COMPOSITE: [(&str, &[u8], UiPart); 2] = [
+    ("vertex", b"sga_dr_vs_pos_color_tex", UiPart::Vertex),
+    ("pixel", b"default_ps_tex", UiPart::Pixel),
+];
+
+fn ui_part_of(stage: &str, container: &[u8]) -> Option<UiPart> {
+    UI_COMPOSITE
+        .iter()
+        .find(|(s, name, _)| *s == stage && container.windows(name.len()).any(|w| w == *name))
+        .map(|(.., part)| *part)
 }
 
-fn header(kind: u64) -> Header {
-    Header {
-        kind,
-        next: std::ptr::null_mut(),
-    }
+/// Its part in the title's UI composite, for a shader of `stage` (none
+/// without the HUD-less picture).
+pub(crate) fn ui_part(stage: &str, container: &[u8]) -> Option<UiPart> {
+    hudless_on().then(|| ui_part_of(stage, container)).flatten()
 }
 
-/// The frame generation swap chain for `hwnd`, made as `desc` says on
-/// `queue`; `None` (one line logged, frame generation off for the run) if
-/// the SDK cannot make it, and then the window's own is made as before.
-pub fn swap_chain(
-    hwnd: HWND,
-    desc: &DXGI_SWAP_CHAIN_DESC1,
-    factory: &IDXGIFactory2,
-    queue: &ID3D12CommandQueue,
-) -> Option<IDXGISwapChain3> {
-    let api = api()?;
-    if FAILED.load(Ordering::Relaxed) {
+/// The title's presented picture: width and height, and format (from the
+/// presenter, each present).
+static PICTURE: AtomicU64 = AtomicU64::new(0);
+static PICTURE_FORMAT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn presented_picture(size: (u32, u32), format: DXGI_FORMAT) {
+    PICTURE.store((u64::from(size.0) << 32) | u64::from(size.1), Relaxed);
+    PICTURE_FORMAT.store(format.0, Relaxed);
+}
+
+/// Formats one swap chain format is copied from (as the presenter's).
+fn family(format: i32) -> Option<u8> {
+    Some(match format {
+        27..=32 => 1,
+        87 | 90 | 91 => 2,
+        23..=25 => 3,
+        9..=14 => 4,
+        _ => return None,
+    })
+}
+
+/// Whether a target of `size` and `format` is the presented picture's.
+fn is_picture(size: (u32, u32), format: i32, picture: u64, picture_format: i32) -> bool {
+    let (w, h) = ((picture >> 32) as u32, picture as u32);
+    w != 0 && size == (w, h) && family(format).is_some() && family(format) == family(picture_format)
+}
+
+/// The title's copy of the HUD-less picture (kept in the common state
+/// between uses), its size and format.
+static HUDLESS: Mutex<Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>> = Mutex::new(None);
+/// Lists with a copy submitted since the last present ([`submitted_hudless`]).
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+
+/// A list that copies the HUD-less picture is being submitted. Lists are
+/// translated on several threads ahead of the presents before them: which
+/// frame a copy is of is known only here, on the thread that presents too.
+/// (Counted as it was recorded, the next frame's copy was taken for this
+/// one's, or left out as a second one, and the UI was interpolated.)
+pub(crate) fn submitted_hudless() {
+    CAPTURES.fetch_add(1, Relaxed);
+}
+
+/// Consumes this present's captured HUD-less texture (if a UI composite copy
+/// ran since the last present) for backends other than AMD FFX (e.g. NVIDIA
+/// DLSS Frame Generation).
+pub(crate) fn take_hudless_resource() -> Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)> {
+    if CAPTURES.swap(0, Relaxed) == 0 || !hudless_on() {
         return None;
     }
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: the queue's own device, into a slot of ours.
-    if unsafe { queue.GetDevice(&mut device) }.is_ok()
-        && let Some(device) = device
-    {
-        fsr3_providers(api, device.as_raw());
-    }
-    let mut out = std::ptr::null_mut();
-    let mut version = Version {
-        header: header(CREATE_SWAP_CHAIN_VERSION),
-        version: SWAP_CHAIN_VERSION,
-    };
-    let mut fsr3 = Override {
-        header: Header { kind: OVERRIDE_VERSION, next: (&raw mut version).cast() },
-        id: FSR3[0].load(Ordering::Relaxed),
-    };
-    let mut create = CreateSwapChainForHwnd {
-        header: Header {
-            kind: CREATE_SWAP_CHAIN_FOR_HWND,
-            next: if fsr3.id != 0 { (&raw mut fsr3).cast() } else { (&raw mut version).cast() },
-        },
-        swap_chain: &raw mut out,
-        hwnd: hwnd.0,
-        desc: std::ptr::from_ref(desc).cast(),
-        fullscreen: std::ptr::null(),
-        factory: factory.as_raw(),
-        queue: queue.as_raw(),
-    };
-    // SAFETY: the SDK's call with a chain that outlives it.
-    let r = unsafe {
-        (api.create)(
-            SWAP_CHAIN_CONTEXT.as_ptr(),
-            (&raw mut create).cast(),
-            std::ptr::null(),
-        )
-    };
-    if r != OK || out.is_null() {
-        tracing::warn!(
-            r,
-            "frame generation off: the SDK made no frame generation swap chain; presenting as before"
-        );
-        FAILED.store(true, Ordering::Relaxed);
-        return None;
-    }
-    // SAFETY: the swap chain the SDK made, with a reference for us.
-    let swap_chain = unsafe { IDXGISwapChain4::from_raw(out) };
-    SWAP_CHAIN.store(out, Ordering::Release);
-    tracing::info!("presenting through AMD's frame generation swap chain");
-    swap_chain.cast().ok()
+    HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The swap chain's size and format, at creation and after each resize; a
-/// frame generation context made for another is let go (made again at the
-/// next prepare).
-pub fn display(width: u32, height: u32, format: i32) {
-    let mut fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
-    let format = surface_format(format);
-    if (fg.display, fg.format) == ([width, height], format) {
-        return;
-    }
-    (fg.display, fg.format) = ([width, height], format);
-    let Some(api) = api() else { return };
-    if CONTEXT.load(Ordering::Acquire).is_null() {
-        return;
-    }
-    configure(api, &fg, FRAME.load(Ordering::Acquire), false);
-    let wait = header(DISPATCH_SWAP_CHAIN_WAIT_FOR_PRESENTS);
-    // SAFETY: the SDK's calls on the contexts it made.
-    unsafe {
-        (api.dispatch)(
-            SWAP_CHAIN_CONTEXT.as_ptr(),
-            (&raw const wait).cast(),
-        );
-        (api.destroy)(CONTEXT.as_ptr(), std::ptr::null());
-    }
-    CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
-}
-
-/// Records the frame generation prepare for the next present on the
-/// upscale's host list, with the upscale's inputs (in the state it left
-/// them in); the first upscale after a present only.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare(
-    list: *mut std::ffi::c_void,
-    depth: Resource,
-    motion_vectors: Resource,
-    jitter: [f32; 2],
-    motion_vector_scale: [f32; 2],
-    render_size: [u32; 2],
-    frame_time_delta: f32,
-    reset: bool,
-    camera: [f32; 4],
+/// Before the title's UI composite on `list`, whose first target is
+/// `resource` (host texture `texture`, in the render target state): copies
+/// it, once a frame, if it is the presented picture and frames are being
+/// generated. On the same queue as the presenter, so the copy runs before
+/// that frame's present and after the one before.
+pub(crate) fn capture_hudless(
+    list: &crate::host::HostList,
+    resource: crate::object::This,
+    texture: &ID3D12Resource,
 ) {
-    if FAILED.load(Ordering::Relaxed)
-        || paused()
-        || SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null()
-        || depth.resource.is_null()
-        || motion_vectors.resource.is_null()
-    {
+    if !crate::live::FRAMEGEN.get() || (status() != Status::Ready && !crate::dlss::fg_ready()) {
         return;
     }
-    let frame = FRAME.load(Ordering::Acquire);
-    if PREPARED.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
-        return;
-    }
-    let Some(api) = api() else { return };
-    let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
-    if CONTEXT.load(Ordering::Acquire).is_null() && !create(api, &fg) {
-        PREPARED.store(0, Ordering::Release);
-        return;
-    }
-    let prepare = PrepareV2 {
-        header: header(DISPATCH_FRAMEGEN_PREPARE_V2),
-        frame,
-        flags: 0,
-        command_list: list,
-        render_size,
-        jitter,
-        motion_vector_scale,
-        frame_time_delta,
-        // (27/11) After F7's pause, the frames it holds are stale.
-        reset: reset || RESUMED.swap(false, Ordering::Relaxed),
-        camera,
-        depth,
-        motion_vectors,
-        // Camera position, up, right and forward: unknown here, left zero.
-        camera_vectors: [0.0; 12],
-    };
-    // SAFETY: the SDK's call on an open host list with live textures.
-    let r = unsafe { (api.dispatch)(CONTEXT.as_ptr(), (&raw const prepare).cast()) };
-    if r != OK {
-        PREPARED.store(0, Ordering::Release);
-    }
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| {
-        tracing::info!(
-            frame,
-            render = ?render_size,
-            result = r,
-            "the first frame generation prepare was recorded"
-        );
-    });
-}
-
-/// Makes the frame generation context; `false` if it cannot be made yet (no
-/// swap chain size or upscale context known) or at all (logged once, frame
-/// generation off for the run: the swap chain presents as is).
-fn create(api: &Api, fg: &Framegen) -> bool {
-    let Some(device) = crate::external::host_device() else {
-        return false;
-    };
-    if fg.display.contains(&0) || fg.max_render.contains(&0) {
-        return false;
-    }
-    let mut dx12 = BackendDx12 {
-        header: header(BACKEND_DX12),
-        device,
-    };
-    let mut fsr3 = Override {
-        header: Header { kind: OVERRIDE_VERSION, next: (&raw mut dx12).cast() },
-        id: FSR3[1].load(Ordering::Relaxed),
-    };
-    let mut create = CreateFramegen {
-        header: Header {
-            kind: CREATE_FRAMEGEN,
-            next: if fsr3.id != 0 { (&raw mut fsr3).cast() } else { (&raw mut dx12).cast() },
-        },
-        flags: fg.upscale_flags & 0b1_1110,
-        display: fg.display,
-        max_render: fg.max_render,
-        format: fg.format,
-    };
-    // SAFETY: the SDK's call with a device that outlives it.
-    let r = unsafe {
-        (api.create)(
-            CONTEXT.as_ptr(),
-            (&raw mut create).cast(),
-            std::ptr::null(),
+    // SAFETY: a plain query of a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let size = (desc.Width as u32, desc.Height);
+    // (A copy of the whole texture: one level, one layer, one sample, as ours.)
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1;
+    if !plain
+        || !is_picture(
+            size,
+            desc.Format.0,
+            PICTURE.load(Relaxed),
+            PICTURE_FORMAT.load(Relaxed),
         )
-    };
-    if r != OK {
-        tracing::warn!(
-            r,
-            display = ?fg.display,
-            render = ?fg.max_render,
-            "frame generation off: no frame generation context; presenting as before"
+    {
+        once!(
+            info,
+            ?size,
+            format = desc.Format.0,
+            "FidelityFX frame generation: a UI composite into another target than the presented picture; no HUD-less picture from it"
         );
-        FAILED.store(true, Ordering::Relaxed);
-        CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
-        return false;
+        return;
     }
-    log_provider(api);
-    tracing::info!(
-        display = ?fg.display,
-        render = ?fg.max_render,
-        flags = create.flags,
-        format = fg.format,
-        "frame generation context on the host GPU"
-    );
-    true
-}
-
-fn configure(api: &Api, fg: &Framegen, frame: u64, enabled: bool) {
-    let c = ConfigureFramegen {
-        header: header(CONFIGURE_FRAMEGEN),
-        swap_chain: SWAP_CHAIN.load(Ordering::Acquire),
-        present_callback: std::ptr::null(),
-        present_context: std::ptr::null_mut(),
-        generate_callback: Some(generate),
-        generate_context: CONTEXT.as_ptr().cast(),
-        enabled,
-        async_workloads: false,
-        hudless: NO_RESOURCE,
-        flags: 0,
-        only_generated: false,
-        rect: [0, 0, fg.display[0] as i32, fg.display[1] as i32],
+    // (The first of a list: the title has one composite a frame.)
+    const HUDLESS_COPY: usize = usize::MAX - 0x4a;
+    if !list.first_use(HUDLESS_COPY) {
+        return;
+    }
+    let frame = crate::queue::title_presents() + 1;
+    let mut kept = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if kept
+        .as_ref()
+        .is_none_or(|(_, s, f)| (*s, *f) != (size, desc.Format))
+    {
+        *kept = texture_made(size, desc.Format);
+    }
+    let Some((copy, ..)) = kept.as_ref() else {
+        return;
+    };
+    const RENDER_TARGET: u32 = 0x4;
+    const COPY_SOURCE: u32 = 0x800;
+    crate::list::ensure_state(list, resource, COPY_SOURCE);
+    list.keep(copy);
+    // SAFETY: an open list (its held barriers go first, by its `Deref`); the
+    // title's target is in the copy state, ours common between uses.
+    unsafe {
+        let l = &list.list;
+        l.ResourceBarrier(&[crate::host::transition(
+            copy,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        l.CopyResource(copy, texture);
+        l.ResourceBarrier(&[crate::host::transition(
+            copy,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
+    }
+    crate::list::ensure_state(list, resource, RENDER_TARGET);
+    list.copies_hudless();
+    once!(
+        info,
+        ?size,
+        format = desc.Format.0,
         frame,
-    };
-    // SAFETY: the SDK's call on the context it made.
-    let r = unsafe { (api.configure)(CONTEXT.as_ptr(), (&raw const c).cast()) };
-    if r != OK {
-        static REPORTED: std::sync::Once = std::sync::Once::new();
-        REPORTED.call_once(|| {
-            tracing::warn!(r, "frame generation configuration refused")
-        });
-    }
-}
-
-/// The SDK's call back to generate a frame: its dispatch on our context.
-unsafe extern "C" fn generate(params: *mut Header, context: *mut std::ffi::c_void) -> u32 {
-    let Some(api) = api() else { return 1 };
-    // SAFETY: the SDK's description, for the context it was configured with.
-    unsafe { (api.dispatch)(context.cast(), params) }
-}
-
-/// Before a present through the frame generation swap chain: frame
-/// generation is on for this frame if an upscale prepared it.
-pub fn before_present() {
-    let Some(api) = api() else { return };
-    if CONTEXT.load(Ordering::Acquire).is_null() {
-        return;
-    }
-    let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
-    let frame = FRAME.load(Ordering::Acquire);
-    configure(api, &fg, frame, !paused() && PREPARED.load(Ordering::Acquire) == frame + 1);
-}
-
-
-/// (27/11) Frames shown per second over the last second (real and generated), 0 before a second
-/// was measured or when the swap chain gives no present count; the window's caption.
-static SHOWN_FPS: AtomicU64 = AtomicU64::new(0);
-/// (27/11) Frames shown per real frame since the start, 0 if not known: the bench card's
-/// "(FG N)". ponytail: since the start, not since the run's start; the loading screens count too.
-static SHOWN_RATIO: AtomicU64 = AtomicU64::new(0);
-
-/// [`SHOWN_FPS`] (0: not known).
-pub fn shown_fps() -> f64 {
-    f64::from_bits(SHOWN_FPS.load(Ordering::Relaxed))
-}
-
-/// [`SHOWN_RATIO`] (0: not known).
-pub fn shown_ratio() -> f64 {
-    f64::from_bits(SHOWN_RATIO.load(Ordering::Relaxed))
-}
-
-/// After a present through the frame generation swap chain, given the swap
-/// chain's count of presents (real and generated): once a second, the real
-/// frame rate and the one shown.
-pub fn after_present(presented: Option<u32>) {
-    let real = FRAME.fetch_add(1, Ordering::AcqRel) + 1;
-    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u64, u32)>> =
-        std::sync::Mutex::new(None);
-    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-    let presented = presented.unwrap_or(0);
-    let Some((at, real_then, presented_then)) = *since else {
-        *since = Some((std::time::Instant::now(), real, presented));
-        return;
-    };
-    let elapsed = at.elapsed();
-    if elapsed < std::time::Duration::from_secs(1) {
-        return;
-    }
-    let seconds = elapsed.as_secs_f64();
-    let shown = (presented.saturating_sub(presented_then)) as f64 / seconds;
-    SHOWN_FPS.store(shown.to_bits(), Ordering::Relaxed);
-    if presented > 0 {
-        SHOWN_RATIO.store((f64::from(presented) / real as f64).to_bits(), Ordering::Relaxed);
-    }
-    tracing::info!(
-        real = (real - real_then) as f64 / seconds,
-        presented = shown,
-        "frames rendered and frames shown (KLBF_FRAMEGEN=1: the extra ones are generated)"
+        "FidelityFX frame generation: the picture is copied before the title's UI composite (HUD-less)"
     );
-    *since = Some((std::time::Instant::now(), real, presented));
+}
+
+fn texture_made(
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+) -> Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)> {
+    let device = &crate::host::host()?.device;
+    texture(device, size, format, D3D12_RESOURCE_STATE_COMMON, false).map(|t| (t, size, format))
+}
+
+/// A texture of ours, in `state`; a render target if `target`.
+fn texture(
+    device: &ID3D12Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+    target: bool,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size.0),
+        Height: size.1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: if target {
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    match unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+    } {
+        Ok(()) => made,
+        Err(e) => {
+            once!(warn, error = %e, ?size, format = format.0, "FidelityFX frame generation: no texture for the HUD-less picture; frames go without it");
+            None
+        }
+    }
+}
+
+fn wait_for_presents(api: &Api, state: &mut State) {
+    if let Some(swap) = state.swap.as_mut() {
+        let mut wait = ffi::Header::new(ffi::SWAPCHAIN_WAIT_FOR_PRESENTS);
+        // SAFETY: a dispatch on the live swap chain context.
+        let _ = unsafe { (api.dispatch)(&mut **swap, &mut wait) };
+    }
+}
+
+/// A line for the menu: what frame generation is this run.
+pub(crate) fn status_line() -> (String, bool) {
+    if let Some(dlss_line) = crate::dlss::fg_status_line() {
+        return dlss_line;
+    }
+    match status() {
+        Status::Off => ("Not started with it: applies on restart.".to_owned(), false),
+        Status::NoUpscaler => (
+            "Needs the PC FSR upscaler (-Fsr3 / -Fsr4K): applies on restart with it.".to_owned(),
+            false,
+        ),
+        Status::Missing(path) => (
+            format!(
+                "{} is missing ({}): copy it from {SOURCE}; applies on restart.",
+                DLL,
+                path.display()
+            ),
+            false,
+        ),
+        Status::Failed(why) => (
+            format!("Could not be used: {why}. Upscaling only; see the log."),
+            false,
+        ),
+        Status::Loaded => ("Loaded; waiting for the swap chain.".to_owned(), false),
+        Status::Ready => (
+            "Switches at the next frame (FFX's swap chain is in place).".to_owned(),
+            true,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -763,13 +2530,289 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fsr3_frame_generation_where_fsr4_is_not_offered() {
-        let v = |list: &[(u64, &str)]| list.iter().map(|&(i, n)| (i, n.to_owned())).collect::<Vec<_>>();
-        let built_in = v(&[(30, "3.1.5"), (31, "3.1.4")]);
-        assert_eq!(fsr3_of(&v(&[(40, "4.0.2"), (30, "3.1.5")]), &built_in), None, "RX 9000: FSR 4's, the SDK's pick");
-        assert_eq!(fsr3_of(&v(&[(30, "3.1.5")]), &built_in), Some(30), "RX 6000 / 7000: FSR 3.1's");
-        assert_eq!(fsr3_of(&v(&[(30, "FSR 3.1.5")]), &[]), Some(30));
-        assert_eq!(fsr3_of(&[], &built_in), None, "the SDK could not say: its own pick");
-        assert_eq!((kind_of("4.0.2"), kind_of("FSR 3.1.6"), kind_of("")), (4, 3, 0));
+    fn the_switch_comes_from_the_variable_then_the_menu() {
+        assert!(!parse_asked(None, None));
+        assert!(parse_asked(Some("1"), None));
+        assert!(!parse_asked(Some("0"), Some("1")));
+        assert!(parse_asked(Some(" 1 "), Some("0")));
+        assert!(parse_asked(None, Some("1")));
+        assert!(!parse_asked(Some(""), Some("0")));
+        assert!(parse_asked(Some(""), Some("1")));
+        assert!(!parse_asked(None, Some("yes")));
+    }
+
+    #[test]
+    fn proxy_swap_chain_is_bypassed_when_framegen_is_off_unless_forced() {
+        assert!(!should_load_proxy(false, None));
+        assert!(!should_load_proxy(false, Some("0")));
+        assert!(!should_load_proxy(false, Some("")));
+        assert!(should_load_proxy(false, Some("1")));
+        assert!(should_load_proxy(false, Some(" 1 ")));
+        assert!(should_load_proxy(true, None));
+        assert!(should_load_proxy(true, Some("0")));
+    }
+
+    #[test]
+    fn the_newest_fsr_3_1_frame_generation_is_asked_for() {
+        let offered = |names: &[&str]| -> Vec<(u64, String)> {
+            names
+                .iter()
+                .zip(1..)
+                .map(|(n, id)| (id, n.to_string()))
+                .collect()
+        };
+        assert_eq!(choose(&offered(&["4.0.2", "3.1.6", "3.1.5"])), Some(1));
+        assert_eq!(choose(&offered(&["FSR 3.1.10", "3.1.9"])), Some(0));
+        assert_eq!(choose(&offered(&["4.0.2", "3.10.0"])), None);
+        assert_eq!(choose(&[]), None);
+        assert_eq!(fsr_3_1_patch("v3.1.6"), Some(6));
+    }
+
+    #[test]
+    fn flags_follow_the_upscaler_and_the_format() {
+        // The title's: HDR colour, inverted depth, auto exposure; and with
+        // motion vectors at display resolution.
+        assert_eq!(
+            create_flags(0x29, DXGI_FORMAT_R8G8B8A8_UNORM),
+            ffi::DEPTH_INVERTED | ffi::ASYNC_WORKLOAD_SUPPORT
+        );
+        assert_eq!(
+            create_flags(0x2b, DXGI_FORMAT_R10G10B10A2_UNORM),
+            ffi::DEPTH_INVERTED | ffi::DISPLAY_RESOLUTION_MOTION_VECTORS | ffi::ASYNC_WORKLOAD_SUPPORT
+        );
+        assert_eq!(
+            create_flags(0x14, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ffi::DEPTH_INFINITE | ffi::MOTION_VECTORS_JITTER_CANCELLATION | ffi::HIGH_DYNAMIC_RANGE | ffi::ASYNC_WORKLOAD_SUPPORT
+        );
+        assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(10));
+        assert_eq!(surface_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(14));
+        assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), Some(17));
+        assert_eq!(surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(4));
+        assert_eq!(surface_format(DXGI_FORMAT_R32_FLOAT), None);
+    }
+
+    /// Calls on a context never overlap across threads (the prepare beside
+    /// the generation crashed in the DLL), and one made from inside another
+    /// on the same thread does not wait for itself.
+    #[test]
+    fn calls_on_a_context_take_turns() {
+        use std::sync::atomic::AtomicU32;
+        static INSIDE: AtomicU32 = AtomicU32::new(0);
+        static MOST: AtomicU32 = AtomicU32::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..200 {
+                        serialized(|| {
+                            let now = INSIDE.fetch_add(1, Relaxed) + 1;
+                            MOST.fetch_max(now, Relaxed);
+                            // FFX calling back from inside: no deadlock.
+                            serialized(std::hint::spin_loop);
+                            INSIDE.fetch_sub(1, Relaxed);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(MOST.load(Relaxed), 1);
+    }
+
+    /// The UI composite's two programs are found by their names (capture-1,
+    /// `337:14`), each in its own stage; their kin are not.
+    #[test]
+    fn the_ui_composite_is_found_by_its_programs() {
+        let container = |name: &str| {
+            [
+                b"DXBC....".as_slice(),
+                name.as_bytes(),
+                b"\0RDAT".as_slice(),
+            ]
+            .concat()
+        };
+        assert_eq!(
+            ui_part_of("vertex", &container("sga_dr_vs_pos_color_tex")),
+            Some(UiPart::Vertex)
+        );
+        assert_eq!(
+            ui_part_of("pixel", &container("default_ps_tex")),
+            Some(UiPart::Pixel)
+        );
+        assert_eq!(ui_part_of("vertex", &container("sga_dr_vs_pos")), None);
+        assert_eq!(ui_part_of("pixel", &container("sga_dr_ps")), None);
+        assert_eq!(
+            ui_part_of("pixel", &container("sga_dr_vs_pos_color_tex")),
+            None
+        );
+        assert_eq!(ui_part_of("compute", &container("default_ps_tex")), None);
+        assert!(hudless_switch(None) && hudless_switch(Some("1")) && !hudless_switch(Some(" 0")));
+    }
+
+    /// The copy is taken only of a target that is the presented picture:
+    /// its size, and a format the presenter copies alike.
+    #[test]
+    fn only_the_presented_picture_is_taken() {
+        let picture = (3840u64 << 32) | 2160;
+        assert!(is_picture((3840, 2160), 28, picture, 28));
+        assert!(is_picture((3840, 2160), 29, picture, 28)); // its sRGB view's format
+        assert!(!is_picture((3840, 2160), 87, picture, 28));
+        assert!(!is_picture((2560, 1440), 28, picture, 28)); // the UI's own target at another size
+        assert!(!is_picture((3840, 2160), 28, 0, 28)); // nothing presented yet
+        assert!(!is_picture((3840, 2160), 41, picture, 41));
+    }
+
+    #[test]
+    fn a_frame_is_generated_only_after_a_prepare() {
+        assert!(generates(true, true, 41, 1, 41));
+        // Recorded ahead: counted at the present before, its own present
+        // finds its number.
+        assert!(generates(true, true, 42, 0, 42));
+        assert!(generates(true, true, 40, 1, 41)); // one since the last present
+        assert!(!generates(true, true, 40, 0, 41)); // menus: no upscaling
+        assert!(!generates(false, true, 41, 1, 41));
+        assert!(!generates(true, false, 41, 1, 41));
+    }
+
+    /// The context is made for the composited back buffer, not the picture's
+    /// size, and the rectangle is the scene in it: the colour input AMD's
+    /// swap chain gives the runtime (iceboerg00/larp-amd PR #622).
+    #[test]
+    fn the_proxy_geometry_is_the_composited_buffer_and_the_scene_in_it() {
+        // A 1440p picture in the window's 4K buffers: the old context made
+        // for the picture's size had black generated frames there.
+        assert_eq!(
+            frame_geometry((2560, 1440), Some((3840, 2160)), None),
+            ((3840, 2160), [0, 0, 3840, 2160])
+        );
+        // Without a proxy the picture is the input colour, whole.
+        assert_eq!(
+            frame_geometry((2560, 1440), None, None),
+            ((2560, 1440), [0, 0, 2560, 1440])
+        );
+        assert_eq!(
+            frame_geometry((2560, 1440), None, Some(D3D12_VIEWPORT::default())),
+            ((2560, 1440), [0, 0, 2560, 1440])
+        );
+    }
+
+    /// The generation rectangle leaves the bars around a boxed scene out of
+    /// the composited buffer, and is clamped into it.
+    #[test]
+    fn the_proxy_rect_leaves_the_bars_out_of_the_buffer() {
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 491.5,
+            TopLeftY: 0.0,
+            Width: 2857.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(
+            frame_geometry((2560, 1440), Some((3840, 2160)), Some(viewport)),
+            ((3840, 2160), [492, 0, 2857, 2160])
+        );
+        // A viewport past an edge: the rectangle stays in the buffer.
+        let over = D3D12_VIEWPORT {
+            TopLeftX: 3800.0,
+            TopLeftY: -0.4,
+            Width: 100.0,
+            Height: 10.0,
+            ..viewport
+        };
+        assert_eq!(
+            frame_geometry((2560, 1440), Some((3840, 2160)), Some(over)),
+            ((3840, 2160), [3800, 0, 40, 10])
+        );
+    }
+
+    /// Movie bars: the lesser side, none when too thin or too thick, no
+    /// change for an all black frame; the rectangle loses them top and
+    /// bottom; fewer bars apply at once, more when read twice.
+    #[test]
+    fn movie_bars_leave_the_generation_rectangle() {
+        assert_eq!(bars_from(60, 64, 1080), Some(60));
+        assert_eq!(bars_from(2, 2, 1080), Some(0));
+        assert_eq!(bars_from(60, 0, 1080), Some(0));
+        assert_eq!(bars_from(400, 400, 1080), Some(0));
+        assert_eq!(bars_from(1080, 1080, 1080), None);
+        assert_eq!(without_bars([0, 0, 1920, 1080], 60), [0, 60, 1920, 960]);
+        assert_eq!(without_bars([26, 10, 1766, 993], 0), [26, 10, 1766, 993]);
+        assert_eq!(without_bars([0, 0, 100, 40], 20), [0, 0, 100, 40]);
+        let mut bars = Bars::default();
+        bars.decide((60, 61), 1080);
+        assert_eq!(bars.current, 0);
+        bars.decide((61, 60), 1080);
+        assert_eq!(bars.current, 60);
+        bars.decide((1080, 1080), 1080);
+        assert_eq!(bars.current, 60);
+        bars.decide((61, 62), 1080);
+        assert_eq!(bars.current, 60);
+        bars.decide((0, 0), 1080);
+        assert_eq!(bars.current, 0);
+    }
+
+    /// A HUD-less texture matches the proxy input when its dimensions equal
+    /// the context's display size (including when [`Swap::hudless`] has padded
+    /// a pillarboxed scene into a buffer-sized texture); an unpadded texture of
+    /// another size does not match.
+    #[test]
+    fn the_hudless_picture_matches_the_proxy_display_size() {
+        let (display, _) = frame_geometry((3840, 2160), Some((3840, 2160)), None);
+        assert!(hudless_matches_input(display, (3840, 2160)));
+        // Pillarboxed scene padded by `Swap::hudless` to buffer size still matches.
+        let (display, _) = frame_geometry(
+            (2560, 1440),
+            Some((3840, 2160)),
+            Some(D3D12_VIEWPORT {
+                TopLeftX: 491.0,
+                TopLeftY: 0.0,
+                Width: 2560.0,
+                Height: 1440.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }),
+        );
+        assert!(hudless_matches_input(display, (3840, 2160)));
+        assert!(!hudless_matches_input(display, (2560, 1440)));
+    }
+
+    /// A context is configured onto the swap chain only for the input colour
+    /// size it was made for: the first present after a resize sees one made
+    /// for the size before it, and that present is shown as it is (the black
+    /// generated frames of the reported geometry mismatch).
+    #[test]
+    fn a_context_is_only_configured_for_the_input_size_it_was_made_for() {
+        let (made_for, _) = frame_geometry((2560, 1440), Some((2560, 1440)), None);
+        let (resized, _) = frame_geometry((2560, 1440), Some((3840, 2160)), None);
+        assert!(inputs_match(made_for, made_for));
+        assert!(!inputs_match(made_for, resized));
+        assert!(!inputs_match(resized, made_for));
+    }
+
+    #[test]
+    fn presented_rates_must_be_plausible() {
+        assert_eq!(presented_rate(100, 220, 60, 1.0), Some(120.0));
+        assert_eq!(presented_rate(u32::MAX - 9, 50, 30, 1.0), Some(60.0));
+        assert_eq!(presented_rate(100, 120, 60, 1.0), None);
+        assert_eq!(presented_rate(100, 400, 60, 1.0), None);
+        assert_eq!(presented_rate(100, 160, 0, 1.0), None);
+    }
+
+    #[test]
+    fn without_the_dll_upscaling_goes_on_and_the_file_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!dir.path().join(DLL).is_file());
+        assert!(SOURCE.contains("v2.4.0") && SOURCE.contains(DLL));
+        let (line, live) = {
+            set_status(Status::Missing(dir.path().join(DLL)));
+            status_line()
+        };
+        assert!(
+            !live && line.contains(DLL) && line.contains("restart"),
+            "{line}"
+        );
+        set_status(Status::Off);
     }
 }

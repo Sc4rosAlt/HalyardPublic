@@ -1,3 +1,3 @@
 @echo off
-rem Halyard : double-clic pour ouvrir le lanceur du jeu.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\launch.ps1"
+rem Halyard : ouvre le menu (lancer le jeu, le regler).
+start "" powershell -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0halyard\menu.ps1"

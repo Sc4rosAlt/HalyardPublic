@@ -37,7 +37,7 @@ const BEFORE: [u32; 4] = [1, 2, 3, 4];
 
 /// How the program names the nodes' memory.
 #[derive(Clone, Copy, PartialEq)]
-enum Descriptor {
+pub(super) enum Descriptor {
     /// The buffer's descriptor from the table.
     Table,
     /// Numbers, as the title builds it: dwords 0 and 1 (the base address
@@ -48,12 +48,12 @@ enum Descriptor {
 
 /// The descriptor the title builds for the 64-bit form: the whole address
 /// space, sorted boxes, barycentrics returned.
-const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
+pub(super) const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
 
 /// The program: per thread, the record's twelve operand dwords in v1-v12,
 /// the instruction's result in v13-v16 (under a lane mask of the threads
 /// whose record says so), stored to the UAV at 16 bytes a thread.
-fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
+pub(super) fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -115,7 +115,7 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     w
 }
 
-fn native(words: &[u32]) -> NativeProgram {
+pub(super) fn native(words: &[u32]) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -169,6 +169,32 @@ fn build(
 pub(super) fn build_compute_shader(
     native: &NativeProgram,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
+    let (lowered, res) = lower_compute_shader(native)?;
+    let shader = HostShader {
+        ray_queries: Default::default(),
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    Ok((shader, res))
+}
+
+/// [`build_compute_shader`] before the translation is wrapped as a host
+/// shader: for a test that looks at what the lowering did (the reads it
+/// marked pure, its test-only counters).
+fn lower_compute_shader(
+    native: &NativeProgram,
+) -> Result<(lower::Lowered, resource::Resources), ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
@@ -184,25 +210,7 @@ pub(super) fn build_compute_shader(
         prims: Vec::new(),
         mesh_stride: 0,
     })?;
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
-        half_views: Vec::new(),
-        table_reads: None,
-        wave: Default::default(),
-    };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-    Ok((shader, res))
+    Ok((lowered, res))
 }
 
 /// One thread's test: a node (by its index in the node list), the kind its
@@ -645,6 +653,18 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn a_box_node_across_two_pages_of_title_memory_matches_the_reference_on_the_card() {
+    // The first node of the scene is a 128-byte box node; here it starts in
+    // the last 64 bytes of a 64 KiB page, so its second half is looked up
+    // again (`bvh_second_words`), while the other box nodes read it through
+    // the first half's copy.
+    let base = 0x12_3456_f7c0u64;
+    assert_eq!((base + u64::from(NODES)) & 0xffff, 0x1_0000 - 64);
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
         let native = native(&program(wide, WHOLE));
@@ -670,6 +690,26 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
         let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+}
+
+/// The directory of title-memory copies (`SLOT_MEMORY`) is the host's own
+/// copy on the card, which only the host's copies ahead of a submission
+/// change: an entry reads the same all through a dispatch, whatever the
+/// program stores. The lowering marks its entry loads pure reads, so the
+/// optimiser reuses one across stores (the fault note of a page without a
+/// copy is one). PR #166 of `lobomfz/VIctory-xmem`, via the closed
+/// `xmem-windows-ports` branch.
+#[test]
+fn the_memory_directory_entry_is_a_pure_read() {
+    for wide in [true, false] {
+        let native = native(&program(wide, WHOLE));
+        let (lowered, _) = lower_compute_shader(&native).expect("lowers through the directory");
+        assert!(
+            lowered.pure_reads >= 1,
+            "wide: {wide}: the directory entry loads are pure reads (got {})",
+            lowered.pure_reads
+        );
     }
 }
 
@@ -704,38 +744,272 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     }
 }
 
-/// (Fox T, `VICTORY_BVH_PAGE_REUSE=1`) The second half of a 128-byte box node read through
-/// the first half's directory entry where both lie in one page: the same results on the
-/// card, and through the host's directory the program still lowers and validates.
+/// A buffer view picked from the table at an index the program computes,
+/// whose dwords 0 and 1 the program reads as numbers (the tracer takes its
+/// structure's address so, by an index from a constant buffer): they are
+/// the view's title address from the host's table by view heap slot, after
+/// the strides in the same root view.
 #[test]
-fn the_second_half_of_a_box_node_in_the_same_page_gives_the_same_results() {
-    let was = crate::emit::TEST_BVH_PAGE_REUSE.replace(Some(true));
-    {
-        let _memory = Memory::at(BASE);
-        run(true, WHOLE, BASE + u64::from(NODES), true);
+fn a_picked_views_address_comes_from_the_hosts_table() {
+    use super::{SLOT_STRIDES, SLOT_STRIDES_BYTES, VIEW_ADDRESSES};
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F06_8500, // s_lshl_b32 s6, s0, 5
+        0xF408_0202,
+        0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0208, // v_mov_b32 v1, s8
+        0x7E04_0209, // v_mov_b32 v2, s9
+        0x342A_0083, // v_lshlrev_b32 v21, 3, v0
+        0xE074_1000,
+        0x8003_0115, // buffer_store_dwordx2 v[1:2], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let (shader, _) = build_compute_shader(&native(&words)).expect("the program lowers");
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
+    assert!(
+        !shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_VIEW_ADDRESS)),
+        "no host word for a fixed place"
+    );
+    let mut table = vec![0u32; SLOT_STRIDES_BYTES as usize / 4];
+    let at = VIEW_ADDRESSES as usize / 4;
+    // Slot 2, the one picked; slot 0 as a decoy.
+    table[at..at + 2].copy_from_slice(&[0xdead_0000, 0xdd]);
+    table[at + 4..at + 6].copy_from_slice(&[0x1234_5600, 0x42]);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let decoy = [7u32; 4];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    // s0: the picked view's place in the table (slot 2).
+                    roots: vec![
+                        (0, Root::Constants(vec![2, 0, 0, 0, 0])),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                    ],
+                    views: &[
+                        View::Buffer { data: &decoy, stride: Stride::Raw },
+                        View::RawUav(8 * THREADS),
+                        View::Buffer { data: &decoy, stride: Stride::Raw },
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for t in 0..THREADS as usize {
+            assert_eq!(out[0][2 * t..2 * t + 2], [0x1234_5600, 0x42], "{label} thread {t}");
+        }
+        ran += 1;
     }
-    {
-        let base = 0x312_3456_7800u64;
-        let structure = base + u64::from(NODES);
-        let _memory = Memory::at(base);
-        let descriptor = Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32 | bvh::BOX_SORT);
-        run(false, descriptor, 0, true);
-    }
-    for wide in [true, false] {
-        let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
-        assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
-    }
-    crate::emit::TEST_BVH_PAGE_REUSE.set(was);
+    assert!(ran > 0, "no SM 6.6 device available");
 }
 
-/// (Fox T) With `VICTORY_BVH_PAGE_REUSE` off the translation is the one before the switch:
-/// the same module whether the switch is unset or set to off.
+/// A register that holds a lane mask on one path and a number on the other
+/// (the ray tracer's SGPRs reused between saved masks and constant-buffer
+/// fields), joined where the wave takes one edge, then cut with mask
+/// operations and read as a number: the mask operations compute on the
+/// numbers (`sop`), and the read is the console's register.
 #[test]
-fn page_reuse_off_translates_as_before() {
-    let was = crate::emit::TEST_BVH_PAGE_REUSE.replace(Some(false));
-    let off = build(true, WHOLE).expect("lowers").0.dxil;
-    crate::emit::TEST_BVH_PAGE_REUSE.set(Some(true));
-    let on = build(true, WHOLE).expect("lowers").0.dxil;
-    crate::emit::TEST_BVH_PAGE_REUSE.set(was);
-    assert_ne!(off, on, "the switch changes nothing");
+fn mask_operations_on_a_joined_number_give_the_number() {
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x7D88_0098, // v_cmp_gt_u32 vcc_lo, 24, v0
+        0x8706_7E6A, // s_and_b32 s6, vcc_lo, exec_lo (lanes 0-23)
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0x8106_8101, // s_add_i32 s6, s1, 1 (a number)
+        0x8707_FF06,
+        0x00FF_00FF, // s_and_b32 s7, s6, 0x00ff00ff
+        0x8808_0207, // s_or_b32 s8, s7, s2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0208, // v_mov_b32 v1, s8
+        0x342A_0082, // v_lshlrev_b32 v21, 2, v0
+        0xE070_1000,
+        0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    // On the first try refused, as before (programs that translate so do
+    // not change); `translate` tries such a program once more with mask
+    // operations on numbers read as numbers.
+    match build_compute_shader(&native(&words)) {
+        Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
+        .expect("the program lowers");
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // The hardware device only: the program declares the console's 32
+    // lanes (its wave operations), which WARP does not take.
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("the {label} device does not take this program (waves of 64?): {e}; not run");
+                continue;
+            }
+        };
+        let unused = [0u32; 4];
+        for (constants, want) in [
+            // The mask's path: lanes 0-23 as the number.
+            ([0, 0x1234_5678, 0x0100_0000], 0x01FF_00FF),
+            // The number's path.
+            ([1, 0x1234_5678, 0x0100_0000], 0x0134_0079),
+        ] {
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants([&constants[..], &[0, 0]].concat()))],
+                        views: &[View::Buffer { data: &unused, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            for t in 0..THREADS as usize {
+                assert_eq!(out[0][t], want, "{label} {constants:x?} thread {t}");
+            }
+        }
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("not run on a device; lowered only");
+    }
+}
+
+/// AMD hardware BVH4 (`VICTORY_HW_BVH`): lowering with `TEST_HW_BVH = Some(0x22)`
+/// emits `SLOT_MEMORY_VAS`, `SLOT_AMD_EXT`, and the per-lane `@bvh_va_cache`
+/// global across chained BVH calls (omitted when `TEST_BVH_VA_CACHE = Some(false)`),
+/// and passes DXIL validation cleanly.
+#[test]
+fn amd_hw_bvh_lowers_with_va_table_magic_uav_and_cache_toggle() {
+    struct HwReset;
+    impl Drop for HwReset {
+        fn drop(&mut self) {
+            super::lower::TEST_HW_BVH.set(None);
+            super::lower::TEST_BVH_VA_CACHE.set(None);
+        }
+    }
+    let _reset = HwReset;
+    super::lower::TEST_HW_BVH.set(Some(0x22));
+    super::lower::TEST_BVH_VA_CACHE.set(Some(true));
+
+    // Program with TWO sequential `image_bvh64_intersect_ray` calls so the
+    // per-lane `bvh_va_cache` stays live across both calls (in a single-call
+    // non-looping shader, `victory-dxil` folds the entry store and eliminates
+    // the dead cache global).
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xBE98_03FF,
+        0x0000_0000, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        0xF19C_9F07,
+        0x0006_0D01,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray #1
+        0xF19C_9F07,
+        0x0006_0D01,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray #2
+        0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+        0xE078_1000,
+        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let (mut single, _) = build(true, WHOLE).expect("single hw bvh lowers");
+    assert!(single.root_srvs.contains(&super::SLOT_MEMORY_VAS));
+    assert!(single.root_uavs.contains(&super::SLOT_AMD_EXT));
+    assert!(single.root_uavs.contains(&super::SLOT_FAULTS));
+
+    let (mut cached, _) = build_compute_shader(&native(&words)).expect("chained hw bvh with cache lowers");
+    assert!(
+        cached.root_srvs.contains(&super::SLOT_MEMORY_VAS),
+        "expected SLOT_MEMORY_VAS in root_srvs: {:?}",
+        cached.root_srvs
+    );
+    assert!(
+        cached.root_uavs.contains(&super::SLOT_AMD_EXT),
+        "expected SLOT_AMD_EXT in root_uavs: {:?}",
+        cached.root_uavs
+    );
+
+    super::lower::TEST_BVH_VA_CACHE.set(Some(false));
+    let (mut direct, _) = build_compute_shader(&native(&words)).expect("chained hw bvh without cache lowers");
+    assert!(direct.root_srvs.contains(&super::SLOT_MEMORY_VAS));
+    assert!(direct.root_uavs.contains(&super::SLOT_AMD_EXT));
+    assert_ne!(
+        cached.dxil, direct.dxil,
+        "VICTORY_BVH_VA_CACHE=1 and =0 must emit distinct DXIL"
+    );
+    assert!(
+        cached.dxil.len() > direct.dxil.len(),
+        "expected cached HW BVH DXIL ({} bytes) to be larger than direct ({} bytes) due to @bvh_va_cache lookup",
+        cached.dxil.len(),
+        direct.dxil.len()
+    );
+
+    if let Some(dll) = super::validator::Validator::default_path()
+        && let Ok(mut v) = super::validator::Validator::load(Some(&dll))
+    {
+        v.validate(&mut single.dxil).expect("single hw bvh DXIL validates");
+        v.validate(&mut cached.dxil).expect("cached hw bvh DXIL validates");
+        v.validate(&mut direct.dxil).expect("direct hw bvh DXIL validates");
+    }
+
+    // If running on an AMD RDNA 2/3/4 GPU with hardware BVH support, verify
+    // the driver compiles both cached and uncached HW BVH PSOs cleanly.
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(host) = Host::new(false)
+        && let Some(guard) = super::host::enable_amd_bvh(&host.device)
+    {
+        host.compute_pipeline(&cached)
+            .expect("AMD driver compiles cached HW BVH PSO");
+        host.compute_pipeline(&direct)
+            .expect("AMD driver compiles direct HW BVH PSO");
+        drop(guard);
+    }
 }

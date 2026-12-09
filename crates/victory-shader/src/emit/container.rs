@@ -5,7 +5,7 @@
 
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SigElement {
+pub struct SigElement {
     pub name: String,
     pub index: u32,
     /// DXIL semantic kind (0 arbitrary, 1 vertex id, 3 position, 16 target...).
@@ -64,19 +64,40 @@ impl SigElement {
     }
 }
 
+/// Gives the elements of a row whose interpolation mode nothing decided
+/// (float elements, unless `read` and read) the mode the row's other
+/// elements agree on: DXIL wants one mode per row, and the console's
+/// signature, packed by the source's modes, had one (an int or a system
+/// value beside a float means the float was `nointerpolation`).
+/// (After VIctory 13091f6e.)
+pub fn same_mode_per_row(elements: &mut [SigElement], read: bool) {
+    let free = |e: &SigElement| e.kind == 0 && e.comp == 9 && !(read && e.usage != 0);
+    let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    for row in rows {
+        let decided = |e: &&SigElement| e.row == Some(row) && !free(e) && e.interp != 0;
+        let mut modes = elements.iter().filter(decided).map(|e| e.interp);
+        let Some(mode) = modes.next() else { continue };
+        if modes.any(|m| m != mode) {
+            continue;
+        }
+        let undecided = |e: &&mut SigElement| e.row == Some(row) && free(e);
+        for e in elements.iter_mut().filter(undecided) {
+            e.interp = mode;
+        }
+    }
+}
+
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
-pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+pub fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last), then by name offset:
-    // of two elements packed into one register, the one first in element
-    // order comes first whatever its columns (a sort by column made the
-    // validator refuse 72 of the title's vertex, mesh and pixel programs:
-    // "does not match expected for module").
+    // the rows sorted by register (unallocated last), then name offset.
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -119,63 +140,13 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
-/// One interpolation mode per register. The console's compiler packs only elements of one
-/// mode into a register, and the validator refuses two ("has interpolation mode that differs
-/// from another element packed into the same row"), but the modes here are partly defaults: a
-/// float is linear unless a pixel program's reads say otherwise, so a float the console
-/// declared `nointerpolation` beside an integer came out linear. Where a register's modes
-/// differ, the elements whose mode is fixed give it to the others if they agree on one: an
-/// integer or the front face (constant only) and, with `read` (pixel inputs), an element the
-/// program reads (the mode its reads asked for). The others' mode decides nothing: an
-/// output's interpolation is the pixel input's, and an input no read asks for is never
-/// interpolated. A register whose modes agree stays as it was.
-/// The title's 70 programs that packed two modes into a register (23 vertex and mesh, 47
-/// pixel) each had a float of the console's constant mode (its `PSV0`) beside an integer, the
-/// front face, or an input read at its vertices, that float written (outputs) or not read
-/// (inputs).
-pub(crate) fn one_mode_per_register(elements: &mut [SigElement], read: bool) {
-    // (portB: soldsawn's, `VICTORY_ONE_MODE_PER_REGISTER=1`; cool_fox keeps each mode)
-    if !super::base_switch("VICTORY_ONE_MODE_PER_REGISTER") {
-        return;
-    }
-    let fixed = |e: &SigElement| e.comp != 9 || e.kind == 13 || (read && e.usage != 0);
-    let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
-    rows.sort_unstable();
-    rows.dedup();
-    for row in rows {
-        // (an undefined mode, 0, takes the others' in the validator)
-        let of = |e: &SigElement| e.row == Some(row) && e.interp != 0;
-        let mut modes: Vec<u8> = elements
-            .iter()
-            .filter(|e| of(e))
-            .map(|e| e.interp)
-            .collect();
-        modes.sort_unstable();
-        modes.dedup();
-        if modes.len() < 2 {
-            continue;
-        }
-        let mut given: Vec<u8> = elements
-            .iter()
-            .filter(|e| of(e) && fixed(e))
-            .map(|e| e.interp)
-            .collect();
-        given.sort_unstable();
-        given.dedup();
-        let [mode] = given[..] else { continue };
-        for e in elements.iter_mut().filter(|e| of(e) && !fixed(e)) {
-            e.interp = mode;
-        }
-    }
-}
-
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
-pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
+pub const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
 /// and primitive element, times the maxima rounded up to multiples of 32.
-pub(crate) fn mesh_output_bytes(
+pub fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
     max_vertices: u32,
@@ -188,7 +159,7 @@ pub(crate) fn mesh_output_bytes(
 
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Binding {
+pub struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
     pub kind: u32,
     pub space: u32,
@@ -197,7 +168,7 @@ pub(crate) struct Binding {
     pub dxil_kind: u32,
 }
 
-pub(crate) struct Psv<'a> {
+pub struct Psv<'a> {
     /// PSV shader kind: 0 pixel, 1 vertex, 2 geometry, 5 compute.
     pub stage: u8,
     /// Vertex: writes `SV_Position`. Pixel: writes depth.
@@ -218,7 +189,7 @@ pub(crate) struct Psv<'a> {
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
-pub(crate) fn psv(p: &Psv) -> Vec<u8> {
+pub fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
             .filter_map(|e| e.row)
@@ -361,7 +332,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The container: parts in order, hashed.
-pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+pub fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let table = 0x20 + 4 * parts.len();
     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total);
@@ -388,7 +359,7 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 /// The container hash D3D12 checks: MD5 whose last block carries the bit
 /// count first and `2 × bytes + 1` last instead of standard padding.
-pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
+pub fn hash(data: &[u8]) -> [u8; 16] {
     let len = data.len();
     let left = len % 64;
     let mut tail = Vec::with_capacity(128);
@@ -473,91 +444,6 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 mod tests {
     use super::*;
 
-    /// Two elements packed into one register are written in element order, not by column
-    /// (the title's packed pedestrian outputs: TEXCOORD22 in columns 1-2 of the register
-    /// whose column 0 is COLOR0, listed after it).
-    #[test]
-    fn rows_of_one_register_keep_the_element_order() {
-        let element = |name: &str, index, row, col, cols| SigElement {
-            name: name.into(),
-            index,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(row),
-            col,
-            cols,
-            usage: 0,
-            half: false,
-        };
-        let part = signature(
-            &[
-                element("TEXCOORD", 19, 13, 0, 3),
-                element("TEXCOORD", 22, 14, 1, 2),
-                element("COLOR", 0, 14, 0, 1),
-                element("TEXCOORD", 21, 15, 0, 3),
-            ],
-            false,
-        );
-        let u32_at = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
-        // (register, semantic index, mask) of each 32-byte row after the 8-byte header
-        let rows: Vec<(u32, u32, u8)> = (0..4)
-            .map(|k| 8 + 32 * k)
-            .map(|at| (u32_at(at + 20), u32_at(at + 8), part[at + 24]))
-            .collect();
-        assert_eq!(rows, [(13, 19, 0b111), (14, 22, 0b110), (14, 0, 0b1), (15, 21, 0b111)]);
-    }
-
-    /// The registers of the title's programs that packed two modes: a float beside an integer
-    /// or the front face, an unread input beside one read at its vertices. Registers whose modes
-    /// agree, and those whose fixed elements disagree, keep their modes.
-    #[test]
-    fn one_register_takes_the_mode_of_its_fixed_elements() {
-        let element = |name: &str, row, col, cols, comp, interp, usage| SigElement {
-            name: name.into(),
-            index: 0,
-            kind: if name == "SV_IsFrontFace" { 13 } else { 0 },
-            comp,
-            interp,
-            row: Some(row),
-            col,
-            cols,
-            usage,
-            half: false,
-        };
-        let modes = |els: &[SigElement]| els.iter().map(|e| e.interp).collect::<Vec<_>>();
-        // VS_Transform_VfxVBuffer_AlphaClip's outputs: TEXCOORD2 (float2) beside TEXCOORD14
-        // (uint2) in register 7; register 6 holds two linear floats.
-        let mut outputs = vec![
-            element("TEXCOORD", 6, 0, 3, 9, 2, 0b111),
-            element("TEXCOORD", 6, 3, 1, 9, 2, 0b1),
-            element("TEXCOORD", 7, 0, 2, 9, 2, 0b11),
-            element("TEXCOORD", 7, 2, 2, 5, 1, 0b11),
-        ];
-        one_mode_per_register(&mut outputs, false);
-        assert_eq!(modes(&outputs), [2, 2, 1, 1]);
-        // A pixel program's inputs: an unread float beside the front face; another beside an
-        // input read at its vertices (constant), where the float would be linear.
-        let mut inputs = vec![
-            element("TEXCOORD", 9, 0, 1, 9, 2, 0),
-            element("SV_IsFrontFace", 9, 1, 1, 5, 1, 0b1),
-            element("NORMAL", 5, 0, 3, 9, 2, 0),
-            element("TEXCOORD", 5, 3, 1, 9, 1, 0b1),
-        ];
-        one_mode_per_register(&mut inputs, true);
-        assert_eq!(modes(&inputs), [1, 1, 1, 1]);
-        // Two floats a pixel program reads in two modes: no element gives the register one.
-        let mut both = vec![
-            element("TEXCOORD", 3, 0, 2, 9, 2, 0b11),
-            element("TEXCOORD", 3, 2, 2, 9, 3, 0b11),
-        ];
-        one_mode_per_register(&mut both, true);
-        assert_eq!(modes(&both), [2, 3]);
-        // As outputs nothing is read: the floats keep their defaults too.
-        one_mode_per_register(&mut both, false);
-        assert_eq!(modes(&both), [2, 3]);
-    }
-
     #[test]
     fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
         let integer = SigElement {
@@ -627,5 +513,44 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    fn el(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    /// An unread float beside the front face (constant) takes the row's
+    /// mode; a read float keeps its own in an input signature; a row whose
+    /// decided elements disagree, and other rows, are left alone.
+    #[test]
+    fn a_row_keeps_one_interpolation_mode() {
+        let mut inputs = vec![
+            el("TEXCOORD", 0, 9, 2, 0, 0, 0),
+            el("SV_IsFrontFace", 13, 5, 1, 0, 1, 1),
+            el("TEXCOORD", 0, 9, 2, 1, 0, 1),
+            el("SV_IsFrontFace", 13, 5, 1, 1, 1, 1),
+            el("COLOR", 0, 9, 2, 2, 0, 0),
+            el("COLOR", 0, 4, 1, 2, 1, 1),
+            el("COLOR", 0, 5, 4, 2, 2, 1),
+            el("NORMAL", 0, 9, 2, 3, 0, 1),
+        ];
+        same_mode_per_row(&mut inputs, true);
+        let modes: Vec<u8> = inputs.iter().map(|e| e.interp).collect();
+        assert_eq!(modes, [1, 1, 2, 1, 2, 1, 4, 2]);
+        // Outputs: what is written does not decide.
+        let mut outputs = vec![el("TEXCOORD", 0, 9, 2, 0, 0, 1), el("TEXCOORD", 0, 5, 1, 0, 1, 1)];
+        same_mode_per_row(&mut outputs, false);
+        assert_eq!(outputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1]);
     }
 }

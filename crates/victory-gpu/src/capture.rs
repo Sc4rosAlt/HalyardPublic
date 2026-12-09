@@ -2,11 +2,16 @@
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
+//!
+//! With `VICTORY_MARK_FRAME_DIR=<folder>` (also outside the repository), an
+//! F10 press marks a visible render issue: the press is timestamped in the
+//! log and the next presented frame is saved there as
+//! `marked-frame-<n>.png`, before the HUD is drawn over it. Nothing is read
+//! back but that one frame, so F10 costs nothing while it is not pressed.
 
-#[cfg(windows)]
-#[allow(unused_imports)]
-use crate::drawmeter::CountBarriers as _;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -145,8 +150,69 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// The folder an F10 press saves its frame in, if marking (`false`: F10 is
+/// the title's, as before).
+fn mark_folder() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let path = PathBuf::from(std::env::var_os("VICTORY_MARK_FRAME_DIR")?);
+        match victory_core::ensure_outside_repo(&path) {
+            Ok(()) => Some(path),
+            Err(error) => {
+                tracing::warn!(%error, "F10 render capture folder refused");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// An F10 press waits for the next presented frame.
+static MARK_PENDING: AtomicBool = AtomicBool::new(false);
+/// The frame the last F10 press asked for, until it is saved (or found
+/// impossible to save).
+static MARKED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Asks the presenter to save its next frame, without continuous readback:
+/// `false` when no mark folder is set (the title then sees the F10 press).
+pub(crate) fn request_mark() -> bool {
+    if mark_folder().is_none() {
+        return false;
+    }
+    MARK_PENDING.store(true, Relaxed);
+    tracing::info!(last_presented = crate::queue::presented(), "F10 render issue marked");
+    true
+}
+
+/// Whether the mark state (`pending`, `marked`) makes frame `n` wanted: a
+/// pending press picks `n` (the next presented frame), once, and that frame
+/// stays wanted for the saves after it, until it is cleared (`u64::MAX`).
+fn mark_wants_next(pending: &AtomicBool, marked: &AtomicU64, n: u64) -> bool {
+    if pending.swap(false, Relaxed) {
+        marked.store(n, Relaxed);
+        tracing::info!(frame = n, "F10 capture: saving the frame before HUD composition");
+        return true;
+    }
+    marked.load(Relaxed) == n
+}
+
+/// The file a captured frame is saved as, in the capture folder.
+fn frame_name(n: u64) -> String {
+    format!("frame-{n}")
+}
+
+/// The file an F10 frame is saved as, in the mark folder.
+fn marked_name(frame: u64) -> String {
+    format!("marked-frame-{frame}")
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    // An F10 press marks the next presented frame: it is saved even when no
+    // capture folder is set, to the mark folder instead.
+    if mark_wants_next(&MARK_PENDING, &MARKED_FRAME, n) {
+        return true;
+    }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -158,14 +224,26 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
+/// Decides, once per present and before the presentation can be sent ahead:
+/// whether the frame is saved, and whether it is read back at once.
+pub(crate) fn present_plan(frame: u64) -> (bool, bool) {
+    let save = wanted(frame);
+    (save, save || listed(frame))
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    save_as(&frame_name(n), width, height, pitch, bgra, rows);
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
+    save_in(folder, name, width, height, pitch, bgra, rows);
+}
+
+/// [`save_as`] into `folder` (the mark folder for an F10 frame).
+fn save_in(folder: &std::path::Path, name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -190,7 +268,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
 }
 
 /// A PNG of `width * height` pixels of 8-bit RGB.
-pub(crate) fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+pub fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row = width as usize * 3;
     let mut raw = Vec::with_capacity((row + 1) * height as usize);
     for line in rgb.chunks_exact(row.max(1)) {
@@ -320,18 +398,35 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves the frame read back by [`read_back`], if it was: an F10 frame whose
+/// readback was unavailable is noted (it cannot be asked for again).
+pub(crate) fn complete(
+    frame: u64,
+    image: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+) {
+    if let Some((buffer, footprint)) = image {
+        save_read_back(frame, &buffer, &footprint);
+    } else if MARKED_FRAME.compare_exchange(frame, u64::MAX, Relaxed, Relaxed).is_ok() {
+        tracing::warn!(frame, "F10 capture readback was unavailable");
+    }
+}
+
+/// Saves a frame read back by [`read_back`] (8-bit color only). An F10 frame
+/// goes to the mark folder, as [`marked_name`]; every other to the capture
+/// folder, as [`frame_name`].
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    // Taken once: the warning paths below still end the mark.
+    let marked = MARKED_FRAME.compare_exchange(frame, u64::MAX, Relaxed, Relaxed).is_ok();
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
-            tracing::warn!(format = other.0, "frame not saved: not 8-bit color");
+            tracing::warn!(frame, marked, format = other.0, "frame not saved: not 8-bit color");
             return;
         }
     };
@@ -339,12 +434,20 @@ pub(crate) fn save_read_back(
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if let Err(error) = buffer.Map(0, None, Some(&mut data)) {
+            tracing::warn!(frame, marked, %error, "frame readback could not be mapped");
             return;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if marked && let Some(dir) = mark_folder() {
+            match std::fs::create_dir_all(dir) {
+                Ok(()) => save_in(dir, &marked_name(frame), f.Width, f.Height, f.RowPitch as usize, bgra, rows),
+                Err(error) => tracing::warn!(frame, %error, "F10 capture directory could not be created"),
+            }
+        } else {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -411,7 +514,7 @@ fn dump_one(
     let read = unsafe {
         if state != copy {
             list.list
-                .barriers_counted(&[crate::host::transition(texture, state, copy)]);
+                .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
         }
         let read = read_back(&host.device, &list.list, texture);
         // The stencil plane of a depth-stencil target, which the title's
@@ -425,7 +528,7 @@ fn dump_one(
             .flatten();
         if state != copy {
             list.list
-                .barriers_counted(&[crate::host::transition(texture, copy, state)]);
+                .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
         }
         (read, stencil)
     };
@@ -560,10 +663,10 @@ fn small_float(bits: u32, man: u32) -> f32 {
     }
 }
 
-/// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
-/// as channel values scaled so the largest finite one is white (single
-/// channels: lowest black, highest white, as grey). `None` for formats not
-/// handled.
+/// Converts host-format rows to opaque 8-bit RGBA for the RGB dump. Byte
+/// colors and packed 16-bit BGR use their full channel range. Other formats
+/// scale to the highest finite value, with single channels shown in grey
+/// from their lowest to highest value. Returns `None` for unhandled formats.
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
@@ -587,6 +690,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 for x in 0..w {
                     let p = px(x, y, 4);
                     out.extend([p[2], p[1], p[0], 255]);
+                }
+            }
+            return Some(out);
+        }
+        // B5G6R5, B5G5R5A1 and B4G4R4A4 store blue in the low bits.
+        85 | 86 | 115 => {
+            let (rb_bits, green_bits) = match format {
+                85 => (5, 6),
+                86 => (5, 5),
+                _ => (4, 4),
+            };
+            let unorm8 = |value: u16, bits: u32| {
+                let max = (1u16 << bits) - 1;
+                (((value & max) * 255 + max / 2) / max) as u8
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let word = u16_at(px(x, y, 2), 0);
+                    out.extend([
+                        unorm8(word >> (rb_bits + green_bits), rb_bits),
+                        unorm8(word >> rb_bits, green_bits),
+                        unorm8(word, rb_bits),
+                        255,
+                    ]);
                 }
             }
             return Some(out);
@@ -847,8 +974,56 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_f10_mark_picks_the_next_frame_once() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        let pending = AtomicBool::new(false);
+        let marked = AtomicU64::new(u64::MAX);
+        assert!(!super::mark_wants_next(&pending, &marked, 10));
+        pending.store(true, Relaxed);
+        assert!(super::mark_wants_next(&pending, &marked, 10), "the next presented frame");
+        assert_eq!(marked.load(Relaxed), 10);
+        assert!(super::mark_wants_next(&pending, &marked, 10), "asked again before it is saved");
+        assert!(!super::mark_wants_next(&pending, &marked, 11), "only that frame");
+        marked.store(u64::MAX, Relaxed);
+        assert!(!super::mark_wants_next(&pending, &marked, 10));
+        // A press after the first was saved: a frame of its own again.
+        pending.store(true, Relaxed);
+        assert!(super::mark_wants_next(&pending, &marked, 12));
+    }
+
+    #[test]
+    fn captured_frames_have_their_own_names() {
+        assert_eq!(super::frame_name(42), "frame-42");
+        assert_eq!(super::marked_name(42), "marked-frame-42");
+        // An F10 frame cannot be mistaken for a capture's frame.
+        assert_ne!(super::frame_name(42), super::marked_name(42));
+    }
+
+    #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
+        // Each 2x2 target has red, green, blue and a mixed color. The first
+        // row has a padding word, and alpha bits do not affect the RGB dump.
+        for (format, words, mixed) in [
+            (85, [0xf800u16, 0x07e0, 0x001f, 0x8408], [132, 130, 66, 255]),
+            (86, [0x7c00, 0x03e0, 0x801f, 0xc208], [132, 132, 66, 255]),
+            (115, [0x0f00, 0x00f0, 0xf00f, 0xf841], [136, 68, 17, 255]),
+        ] {
+            let [red, green, blue, blend] = words;
+            let rows = [red, green, 0xcafe, blue, blend]
+                .map(u16::to_le_bytes)
+                .concat();
+            let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
+            assert_eq!(
+                super::to_rgba(format, 2, 2, 6, &rows),
+                Some(expected),
+                "format {format}"
+            );
+        }
     }
 
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,

@@ -9,6 +9,8 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
@@ -235,10 +237,12 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, then exits on the host. A run the menu asked to
+/// restart leaves [`victory_core::restart::AGAIN`] so the launcher knows.
 pub extern "C" fn exit(code: i32) -> ! {
+    let code = victory_core::restart::exit_code(code);
     tracing::warn!(code, from = %host::callers(), "title exits");
-    super::gameinput::stop_rumble();
+    victory_gpu::overlay::playtime::checkpoint();
     host::exit(code)
 }
 
@@ -287,7 +291,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
-        super::gameinput::stop_rumble();
+        victory_gpu::overlay::playtime::checkpoint();
     }
     host::terminate_process(process, code)
 }
@@ -309,17 +313,6 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     } else {
         format!("{file}.dll")
     };
-    // (KLBF Lab, FSR port) The title's FidelityFX loader, redirected to the PC DLL
-    // (`VICTORY_FSR_DLL`), is never mapped from the title's folder.
-    #[cfg(windows)]
-    if super::fidelityfx::replaces(&file)
-        && let Some(m) = registry().iter().find(|m| m.serves(&file))
-    {
-        if load {
-            tracing::info!(dll = file, "redirected to the PC FidelityFX DLL");
-        }
-        return Some(handle(m));
-    }
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
@@ -423,28 +416,46 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// "below normal". Six of the title's threads run at "idle", the streaming
 /// pager's among them; on the console they have what the rest of the title
 /// leaves of its cores. A PC's processors are also wanted by other programs
-/// and by our own workers (sixteen when pipelines are made): with every
-/// one of them busy such a thread ran once in four seconds or so, when the
-/// host's scheduler took pity, and the loading that waits for it with it
-/// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
-/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
-fn title_priority(asked: i32) -> i32 {
-    const IDLE: i32 = -15;
-    const LOWEST: i32 = -2;
-    const BELOW_NORMAL: i32 = -1;
-    match asked {
-        IDLE..=LOWEST => BELOW_NORMAL,
-        other => other,
-    }
-}
-
-/// [`title_priority`].
+/// Passes thread priority requests straight through to the host OS.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
+/// The title names the console's processors a thread runs on: noted, and the
+/// thread runs on any of the PC's (`victory_gpu`, `VICTORY_TITLE_FREE`).
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GROUP_AFFINITY,
+    previous: *mut GROUP_AFFINITY,
+) -> i32 {
+    if affinity.is_null() {
+        return 0;
+    }
+    // SAFETY: the title passes a whole record.
+    let named = unsafe { affinity.read_unaligned() };
+    let Some(before) = victory_gpu::title_names_processors(thread, named) else {
+        return 0;
+    };
+    if !previous.is_null() {
+        // SAFETY: the title's record to fill in.
+        unsafe { previous.write_unaligned(before) };
+    }
+    1
+}
+
+/// What the title named, if it did ([`SetThreadGroupAffinity`]); else the
+/// system's answer.
+pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, affinity: *mut GROUP_AFFINITY) -> i32 {
+    match victory_gpu::title_named_processors(thread) {
+        Some(named) if !affinity.is_null() => {
+            // SAFETY: the title's record to fill in.
+            unsafe { affinity.write_unaligned(named) };
+            1
+        }
+        // SAFETY: the title's thread and record.
+        _ => unsafe { windows_sys::Win32::System::Threading::GetThreadGroupAffinity(thread, affinity) },
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -455,6 +466,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -482,6 +494,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(GetThreadGroupAffinity),
         ],
     }
 }
@@ -696,19 +710,16 @@ mod host {
 mod tests {
     use super::*;
 
-    /// The title's idle and lowest threads run below normal; the others as
-    /// it sets them.
+    /// Thread priority requests pass straight through to Windows.
     #[test]
-    fn no_title_thread_waits_for_idle_processors() {
-        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
-        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+    fn thread_priority_passes_through() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
             // SAFETY: plain calls on this thread.
             let thread = unsafe { GetCurrentThread() };
             assert_eq!(SetThreadPriority(thread, -15), 1);
             // SAFETY: as above.
-            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -15);
         })
         .join()
         .unwrap();

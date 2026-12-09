@@ -349,14 +349,18 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// object `out` names and draws with it. They make pipelines from the title's
+/// own cache of precompiled ones (0x218: `vic_CreatePrecompiledComputePso`,
+/// title+0x2480050; 0x1c8: a background job filling graphics variants, which
+/// derives them from a base through 0x1b8, not implemented either). On
+/// failure the title makes the same pipeline the ordinary way (0x1f0,
+/// `create_compute_x`; 0x2b0, `create_stream`): nothing goes undrawn, each
+/// shader costs one failed call. The first ones log the description's
+/// words (its first is the root signature; the rest are the cache's
+/// serialized pipeline data).
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
-pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
+extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
@@ -368,14 +372,6 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
-    }
-    // (C3, item 3) `VICTORY_PIPELINE_METHODS`: still not implemented (the
-    // layout is not established); `=1` counts what the title does next on
-    // this thread (falls back to another creation method, or not), `=dump`
-    // also dumps the first descriptions whole.
-    #[cfg(windows)]
-    if methods::on() {
-        methods::failed(SLOT, desc, _iid, calls);
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
@@ -396,125 +392,15 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
+        tracing::debug!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "a precompiled-pipeline method that is not implemented: the title makes the pipeline the ordinary way instead"
         );
     }
     E_NOTIMPL
-}
-
-/// (C3, item 3) `VICTORY_PIPELINE_METHODS` (default off): a meter of the two
-/// creation methods that are not implemented, 0x1c8 and 0x218. Not an
-/// implementation: their descriptions are console-native (a root signature,
-/// then pointer/length pairs, some lengths 0x14-0x1d8 bytes in title memory,
-/// some 0x200-0x2c0 bytes at GPU addresses: native code), and a fork that
-/// wrote 0x218 natively had the 3D picture turn grey, while with the method
-/// failing the title made the same compute programs from ordinary containers
-/// (allforks ab665c7). The dropped draws of run-113 ("being made", "a stage
-/// of the ray-tracing structure builder") are not these methods'. `=1`: per
-/// slot, failed calls, and what the same thread did next: a pipeline made by
-/// another method (a fallback; by kind) or another failed call first;
-/// `=dump`: also the first four descriptions of each slot whole (32 words),
-/// the IID, and the first 64 bytes of every pointer/length pair (DXBC or not).
-/// A line every 5 s: "pipeline methods 0x1c8/0x218 ...".
-#[cfg(windows)]
-pub(crate) mod methods {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    fn mode() -> u8 {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("VICTORY_PIPELINE_METHODS").as_deref().map(str::trim) {
-            Ok("1") => 1,
-            Ok("dump") => 2,
-            _ => 0,
-        })
-    }
-
-    pub(crate) fn on() -> bool {
-        mode() != 0
-    }
-
-    thread_local! {
-        static LAST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    }
-
-    /// Per slot (0x1c8, 0x218): failed calls; followed by a graphics pipeline
-    /// made, by a compute one, by another failed call.
-    static N: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
-    static LINE_MS: AtomicU64 = AtomicU64::new(0);
-
-    fn i(slot: usize) -> usize {
-        usize::from(slot == 0x218)
-    }
-
-    fn words(at: usize, n: usize) -> Option<Vec<u64>> {
-        let mut bytes = vec![0u8; n * 8];
-        (at != 0 && crate::host::read_into(at as *const u8, &mut bytes))
-            .then(|| bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect())
-    }
-
-    pub(crate) fn failed(slot: usize, desc: *const u8, iid: *const super::Iid, calls: u32) {
-        if let Some(before) = LAST.replace(Some(slot)) {
-            N[i(before)][3].fetch_add(1, Relaxed);
-        }
-        N[i(slot)][0].fetch_add(1, Relaxed);
-        if mode() == 2 && calls <= 4 {
-            let mut text = String::new();
-            let iid_words = words(iid as usize, 2);
-            if let Some(w) = words(desc as usize, 32) {
-                text.push_str(&format!("words {w:x?}"));
-                for k in 0..31 {
-                    let (at, len) = (w[k] as usize, w[k + 1] as usize);
-                    if at > 0x1_0000 && (1..=0x1_0000).contains(&len) {
-                        let mut head = vec![0u8; len.min(64)];
-                        if crate::host::read_into(at as *const u8, &mut head) {
-                            let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
-                            text.push_str(&format!(
-                                "; pair at word {k}: {at:#x}+{len:#x}{} {hex}",
-                                if head.starts_with(b"DXBC") { " (DXBC)" } else { "" }
-                            ));
-                        }
-                    }
-                }
-            }
-            tracing::info!(
-                slot = format_args!("{slot:#x}"),
-                calls,
-                iid = format_args!("{iid_words:x?}"),
-                "pipeline methods dump (VICTORY_PIPELINE_METHODS=dump): {text}"
-            );
-        }
-        line();
-    }
-
-    /// A pipeline was made (by an implemented method) on this thread.
-    pub(crate) fn made(compute: bool) {
-        if !on() {
-            return;
-        }
-        if let Some(slot) = LAST.take() {
-            N[i(slot)][if compute { 2 } else { 1 }].fetch_add(1, Relaxed);
-        }
-    }
-
-    fn line() {
-        let now = crate::host::now_ms();
-        let last = LINE_MS.load(Relaxed);
-        if now < last + 5000 || LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
-            return;
-        }
-        let n: Vec<Vec<u64>> = N.iter().map(|s| s.iter().map(|a| a.swap(0, Relaxed)).collect()).collect();
-        tracing::info!(
-            "pipeline methods 0x1c8/0x218 (VICTORY_PIPELINE_METHODS), last 5 s: 0x1c8 failed {}, then the thread made a graphics \
-             pipeline {} / a compute one {} / failed again first {}; 0x218 failed {}, then graphics {} / compute {} / failed again first {}; \
-             pipelines made through them 0 (not implemented)",
-            n[0][0], n[0][1], n[0][2], n[0][3], n[1][0], n[1][1], n[1][2], n[1][3]
-        );
-    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -570,7 +456,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = pipeline::create_precompiled_compute as *const (); // 0x218 (VICTORY_PRECOMPILED; else as unknown_pipeline)
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -590,6 +476,144 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+
+// ---------------------------------------------------------------------------
+// Host: GPU upload heaps on Windows versions that do not offer them.
+
+/// The experimental feature that lets the Agility SDK offer
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` on a Windows version that does not support it
+/// (`{45dc51f3-767f-4588-b206-0baa2b16fbae}` in `d3d12.h`; no configuration
+/// struct). The windows crate has `D3D12ExperimentalShaderModels` but not
+/// this one.
+#[cfg(windows)]
+const GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+
+/// The build from which Windows offers GPU upload heaps itself (Windows 11
+/// 24H2); before it, the heaps come through the fallback in the Agility SDK's
+/// `D3D12Core.dll` ([`enable_upload_heaps_before_first_device`]).
+#[cfg(windows)]
+const SHARE_FROM_BUILD: u32 = 26100;
+
+/// Whether [`enable_upload_heaps_before_first_device`] asks: a Windows older
+/// than build 26100 (24H2), not Wine (whose D3D12 is another implementation),
+/// and not switched off with `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0` (or
+/// `off`).
+#[cfg(windows)]
+fn asks_for_upload_heaps(wine: bool, build: Option<u32>, switch: Option<&str>) -> bool {
+    let off = switch.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    !wine && !off && build.is_some_and(|build| build < SHARE_FROM_BUILD)
+}
+
+/// Asks Direct3D 12 for GPU upload heaps on a Windows version that does not
+/// offer them (Darner forge #859), before the first device of the process.
+///
+/// Mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`, ReBAR mapped windows and
+/// submission uploads through card memory) needs an OS and a driver that
+/// offer it. Windows 11 24H2 (build 26100) and later do it themselves. Before
+/// 24H2 the runtime's own fallback differs by Agility SDK: 1.614.1 offers the
+/// heaps whenever Windows developer mode is on; 1.615 and later only once the
+/// program has enabled this experimental feature, which the runtime refuses
+/// (`E_NOINTERFACE`) with developer mode off. Without the call a 1.615+
+/// `D3D12\D3D12Core.dll` (we ship 1.621) reports
+/// `GPUUploadHeapSupported = false` on Windows 10 even with developer mode and
+/// Resizable BAR on: no mapped card memory. The call must come before the
+/// first device; one made earlier makes the runtime remove it.
+///
+/// Best effort: a refusal is logged (developer mode off, or a runtime older
+/// than 1.615) and the run goes on as before. `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0`
+/// (or `off`) never asks.
+#[cfg(windows)]
+pub fn enable_upload_heaps_before_first_device() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let switch = std::env::var("VICTORY_EXPERIMENTAL_UPLOAD_HEAPS").ok();
+        let wine = on_wine();
+        let build = windows_build();
+        if !asks_for_upload_heaps(wine, build, switch.as_deref()) {
+            tracing::debug!(
+                wine,
+                build = build.unwrap_or(0),
+                "GPU upload heaps: not asking for the experimental feature on this system \
+                 (VICTORY_EXPERIMENTAL_UPLOAD_HEAPS)"
+            );
+            return;
+        }
+        let ids = [GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS];
+        // SAFETY: one feature id, and no configuration structs: this feature
+        // takes none.
+        match unsafe {
+            windows::Win32::Graphics::Direct3D12::D3D12EnableExperimentalFeatures(1, ids.as_ptr(), None, None)
+        } {
+            Ok(()) => tracing::info!(
+                build = build.unwrap_or(0),
+                "GPU upload heaps: the experimental feature for Windows versions that do not offer them is on \
+                 (D3D12GPUUploadHeapsOnUnsupportedOS): mapped card memory is available if the driver offers the \
+                 heaps and Resizable BAR is on"
+            ),
+            Err(e) => tracing::warn!(
+                build = build.unwrap_or(0),
+                code = format_args!("{:#010x}", e.code().0),
+                "GPU upload heaps: the D3D12 runtime refused the experimental feature (Windows developer mode is \
+                 off, or the runtime is older than Agility SDK 1.615): mapped card memory stays off"
+            ),
+        }
+    });
+}
+
+/// Whether we run under Wine (its ntdll exports `wine_get_version`).
+#[cfg(windows)]
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// `RTL_OSVERSIONINFOW`, as `ntdll!RtlGetVersion` writes it.
+#[cfg(windows)]
+#[repr(C)]
+struct OsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform: u32,
+    csd: [u16; 128],
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+}
+
+/// The real Windows build number (10.0.**26100**): `RtlGetVersion`, not
+/// `GetVersionEx`, which lies without a compatibility manifest.
+#[cfg(windows)]
+fn windows_build() -> Option<u32> {
+    static BUILD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let mut info = OsVersionInfoW {
+            size: size_of::<OsVersionInfoW>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            csd: [0; 128],
+        };
+        // SAFETY: a version structure of the size given.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        (status >= 0).then_some(info.build)
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -715,5 +739,36 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    /// The upload-heaps ask's gate: a Windows older than 11 24H2 (build
+    /// 26100), not under Wine, and not switched off.
+    #[cfg(windows)]
+    #[test]
+    fn upload_heaps_are_asked_for_only_before_24h2_and_not_under_wine() {
+        // Windows 10 22H2 and Windows 11 23H2: the runtime's fallback needs
+        // the experimental feature.
+        assert!(asks_for_upload_heaps(false, Some(19045), None));
+        assert!(asks_for_upload_heaps(false, Some(22631), None));
+        // 24H2 and later offer the heaps through the system's runtime.
+        assert!(!asks_for_upload_heaps(false, Some(26100), None));
+        assert!(!asks_for_upload_heaps(false, Some(26200), None));
+        // Wine's D3D12 is its own implementation: the call is skipped.
+        assert!(!asks_for_upload_heaps(true, Some(19045), None));
+        // A build that cannot be read is not asked about.
+        assert!(!asks_for_upload_heaps(false, None, None));
+    }
+
+    /// `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0` (or `off`) never asks; an unset
+    /// switch, `1` or any other value does.
+    #[cfg(windows)]
+    #[test]
+    fn the_upload_heaps_switch_can_turn_the_ask_off() {
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!asks_for_upload_heaps(false, Some(19045), Some(off)), "{off:?}");
+        }
+        for on in ["", "1", "on", "yes"] {
+            assert!(asks_for_upload_heaps(false, Some(19045), Some(on)), "{on:?}");
+        }
     }
 }

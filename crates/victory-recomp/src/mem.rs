@@ -1,0 +1,605 @@
+//! Clean-room Rust surgical recompilation of the title's Heap 0 / Heap 2
+//! GPU resource memory allocator & deallocator (`game_scarlett_master.exe` 1.0.2.1):
+//!
+//! - `vic_AllocResourceMemoryFromHeap0or2` (`+0x2474690`, 61 B)
+//! - `vic_FreeResourceMemoryFromHeap0or2` (`+0x1086b0`, 61 B)
+//!
+//! Every RAGE buffer (`vic_CreateBufferPlacedMemory`) and placed texture/resource
+//! (`vic_CreateBufferResourceMemory`) allocated from Heap 0 (Cached, `0xd00000000`)
+//! or Heap 2 (Write-Combined, `0xd49400000`) passes its exact `cpu_access` bits
+//! (`0` = GPU-only, `1` = CPU-write, `2` = CPU-read, `3` = CPU-RW) and `heap_bits`
+//! (`<= 1` = Heap 2 WC, `> 1` = Heap 0 Cached) to `vic_AllocResourceMemoryFromHeap0or2`,
+//! and frees through `vic_FreeResourceMemoryFromHeap0or2`.
+//!
+//! Replacing these two small functions in Rust forwards each allocation's exact
+//! `(address, effective_size, cpu_access, heap_bits)` and free `(address)` directly
+//! into `victory-gpu::recomp_mem`, eliminating guesswork for GPU-only buffers and
+//! non-CPU-read textures.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+
+use super::{FunctionTarget, RecompStatus, STATS};
+
+// ---------------------------------------------------------------------------
+// Image offsets & verified prologue signatures (game_scarlett_master.exe 1.0.2.1).
+
+pub const ALLOC_HEAP0OR2_RVA: usize = 0x247_4690;
+pub const FREE_HEAP0OR2_RVA: usize = 0x10_86b0;
+
+pub const ALLOC_HEAP2_WC_RVA: usize = 0x221_ad20;
+const ALLOC_HEAP0_CACHED_RVA: usize = 0x247_46d0;
+
+const CHECK_SPECIAL_POOL_RVA: usize = 0x247_2e80;
+pub const FREE_HEAP2_WC_RVA: usize = 0x247_2ef0;
+const FREE_HEAP0_CACHED_RVA: usize = 0x0bf_ae70;
+
+pub const RT_BVH_ALLOC_RVA: usize = 0x007_5440;
+
+const RT_BVH_HEAP_GLOBAL_RVA: usize = 0x842_0808;
+const RT_BVH_SUB_ALLOC_RVA: usize = 0x010_4070;
+const HEAP_FREE_IMPL_RVA: usize = 0x009_3420;
+const GET_HEAP_RVA: usize = 0x4fc_99c0;
+const HEAP_ALLOC_IMPL_RVA: usize = 0x4fa_c3c0;
+
+pub(crate) const ALLOC_HEAP0OR2_PROLOGUE: &[u8] = &[
+    0x4d, 0x85, 0xc0, 0x74, 0x2d, 0xf6, 0xc1, 0x01, 0x74, 0x18, 0x49, 0x83,
+    0xc0, 0x7f, 0xb8, 0x80, 0x00, 0x00, 0x00, 0x49, 0x83, 0xe0, 0x80, 0x49,
+];
+
+pub(crate) const FREE_HEAP0OR2_PROLOGUE: &[u8] = &[
+    0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x89, 0xcb, 0x48, 0x89, 0xd1, 0x48,
+    0x89, 0xd6, 0xe8, 0xbd, 0xa7, 0x36, 0x02, 0x84, 0xc0, 0x74, 0x07, 0x48,
+];
+
+pub(crate) const ALLOC_HEAP2_WC_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xcf, 0x48, 0x89, 0xd6,
+    0x31, 0xc9, 0xb2, 0x02, 0xe8, 0x8b, 0xec, 0xda, 0x02, 0x48, 0x89, 0xc1,
+];
+
+pub(crate) const FREE_HEAP2_WC_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x31, 0xc9, 0xb2, 0x02,
+    0xe8, 0xbf, 0x6a, 0xb5, 0x02, 0x48, 0x89, 0xc1, 0x48, 0x89, 0xf2, 0x48,
+];
+
+pub(crate) const RT_BVH_ALLOC_PROLOGUE: &[u8] = &[
+    0x48, 0x83, 0xec, 0x28, 0x84, 0xd2, 0x74, 0x0c, 0xba, 0x00, 0x01, 0x00,
+    0x00, 0xe8, 0xce, 0x58, 0x1a, 0x02, 0xeb, 0x18, 0x48, 0x8b, 0x05, 0xad,
+];
+
+/// Callbacks into `victory-gpu::recomp_mem` passed from `apps/victory`.
+#[derive(Clone, Copy, Default)]
+pub struct Callbacks {
+    /// `extern "system" fn(addr: u64, len: u64, cpu_access: u8, heap_bits: u8)`
+    pub on_alloc: usize,
+    /// `extern "system" fn(addr: u64)`
+    pub on_free: usize,
+}
+
+type OnAllocFn = unsafe extern "system" fn(u64, u64, u8, u8);
+type OnFreeFn = unsafe extern "system" fn(u64);
+
+type HeapAllocFn = unsafe extern "win64" fn(u64, u64) -> *mut u8;
+type CheckSpecialFn = unsafe extern "win64" fn(*mut u8) -> u8;
+type HeapFreeFn = unsafe extern "win64" fn(*mut u8);
+type GetHeapFn = unsafe extern "win64" fn(u32, u8) -> *mut u8;
+type HeapObjAllocFn = unsafe extern "win64" fn(*mut u8, u64, u64) -> *mut u8;
+type HeapObjFreeFn = unsafe extern "win64" fn(*mut u8, *mut u8);
+
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ON_ALLOC_CB: AtomicUsize = AtomicUsize::new(0);
+static ON_FREE_CB: AtomicUsize = AtomicUsize::new(0);
+static HEAP2_DIRECT_HOOKED: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+unsafe fn fire_on_alloc(ptr: *mut u8, len: u64, cpu_access: u8, heap_bits: u8) {
+    let cb = ON_ALLOC_CB.load(Relaxed);
+    if cb != 0 {
+        // SAFETY: registered by `apps/victory` as `OnAllocFn` living for `'static`.
+        unsafe {
+            let on_alloc: OnAllocFn = std::mem::transmute(cb);
+            on_alloc(ptr as u64, len, cpu_access & 3, heap_bits);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn fire_on_free(ptr: *mut u8) {
+    let cb = ON_FREE_CB.load(Relaxed);
+    if cb != 0 {
+        // SAFETY: registered by `apps/victory` as `OnFreeFn` living for `'static`.
+        unsafe {
+            let on_free: OnFreeFn = std::mem::transmute(cb);
+            on_free(ptr as u64);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn alloc_heap2_wc_raw(base: usize, size: u64, align: u64) -> *mut u8 {
+    // SAFETY: verified against `vic_alloc_heap2_wc` (`+0x221ad20`).
+    unsafe {
+        if HEAP2_DIRECT_HOOKED.load(Acquire) {
+            let get_heap: GetHeapFn = std::mem::transmute(base + GET_HEAP_RVA);
+            let heap = get_heap(0, 2);
+            let alloc: HeapObjAllocFn = std::mem::transmute(base + HEAP_ALLOC_IMPL_RVA);
+            alloc(heap, size, align)
+        } else {
+            let alloc_fn: HeapAllocFn = std::mem::transmute(base + ALLOC_HEAP2_WC_RVA);
+            alloc_fn(size, align)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn free_heap2_wc_raw(base: usize, ptr: *mut u8) {
+    // SAFETY: verified against `vic_free_heap2_wc` (`+0x2472ef0`).
+    unsafe {
+        if HEAP2_DIRECT_HOOKED.load(Acquire) {
+            let get_heap: GetHeapFn = std::mem::transmute(base + GET_HEAP_RVA);
+            let heap = get_heap(0, 2);
+            let free: HeapObjFreeFn = std::mem::transmute(base + HEAP_FREE_IMPL_RVA);
+            free(heap, ptr);
+        } else {
+            let free_fn: HeapFreeFn = std::mem::transmute(base + FREE_HEAP2_WC_RVA);
+            free_fn(ptr);
+        }
+    }
+}
+
+/// Pure calculation of `(effective_size, effective_align)` matching
+/// `vic_AllocResourceMemoryFromHeap0or2` bit-for-bit.
+#[inline(always)]
+pub(crate) fn effective_size_align(cpu_access: u64, size: u64, align: u64) -> (u64, u64) {
+    if (cpu_access & 1) != 0 {
+        let eff_size = size.wrapping_add(0x7f) & !0x7fu64;
+        let eff_align = if align < 0x81 { 0x80 } else { align };
+        (eff_size, eff_align)
+    } else {
+        (size, align)
+    }
+}
+
+/// Replacement for `vic_AllocResourceMemoryFromHeap0or2` (`+0x2474690`).
+unsafe extern "win64" fn recomp_alloc_heap0or2(
+    cpu_access: u64,
+    heap_bits: u8,
+    size: u64,
+    align: u64,
+) -> *mut u8 {
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
+    let (eff_size, eff_align) = effective_size_align(cpu_access, size, align);
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: `IMAGE_BASE` is published before detours are installed; targets
+    // verified against `game_scarlett_master.exe` 1.0.2.1.
+    let ptr = unsafe {
+        if heap_bits <= 1 {
+            alloc_heap2_wc_raw(base, eff_size, eff_align)
+        } else {
+            let alloc_fn: HeapAllocFn = std::mem::transmute(base + ALLOC_HEAP0_CACHED_RVA);
+            alloc_fn(eff_size, eff_align)
+        }
+    };
+    if !ptr.is_null() {
+        STATS.mem_allocs.fetch_add(1, Relaxed);
+        // SAFETY: registered callback.
+        unsafe { fire_on_alloc(ptr, eff_size, (cpu_access & 3) as u8, heap_bits) };
+    }
+    ptr
+}
+
+/// Replacement for `vic_FreeResourceMemoryFromHeap0or2` (`+0x1086b0`).
+unsafe extern "win64" fn recomp_free_heap0or2(heap_bits: u8, ptr: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `FUN_1401086b0`.
+    unsafe {
+        let check: CheckSpecialFn = std::mem::transmute(base + CHECK_SPECIAL_POOL_RVA);
+        if check(ptr) != 0 {
+            return;
+        }
+        STATS.mem_frees.fetch_add(1, Relaxed);
+        fire_on_free(ptr);
+        if heap_bits <= 1 {
+            free_heap2_wc_raw(base, ptr);
+        } else {
+            let free_fn: HeapFreeFn = std::mem::transmute(base + FREE_HEAP0_CACHED_RVA);
+            free_fn(ptr);
+        }
+    }
+}
+
+/// Replacement for direct `vic_alloc_heap2_wc` (`+0x221ad20`): catches the 8
+/// direct Heap 2 Write-Combined callers bypassing `Heap0or2` (`sub_14248E070`,
+/// 6× `j_vic_alloc_heap2_wc`) and registers them as `cpu_access = 1`
+/// (CPU-write, never CPU-read because Heap 2 is WC -> `no_readback` in mode 2).
+unsafe extern "win64" fn recomp_alloc_heap2_wc(size: u64, align: u64) -> *mut u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `vic_alloc_heap2_wc`.
+    let ptr = unsafe { alloc_heap2_wc_raw(base, size, align) };
+    if !ptr.is_null() && size > 0 {
+        STATS.mem_allocs.fetch_add(1, Relaxed);
+        // SAFETY: registered callback.
+        unsafe { fire_on_alloc(ptr, size, 1, 0) };
+    }
+    ptr
+}
+
+/// Replacement for direct `vic_free_heap2_wc` (`+0x2472ef0`).
+unsafe extern "win64" fn recomp_free_heap2_wc(ptr: *mut u8) {
+    if ptr.is_null() {
+        return;
+    }
+    let base = IMAGE_BASE.load(Relaxed);
+    STATS.mem_frees.fetch_add(1, Relaxed);
+    // SAFETY: verified against `vic_free_heap2_wc`.
+    unsafe {
+        fire_on_free(ptr);
+        free_heap2_wc_raw(base, ptr);
+    }
+}
+
+/// Replacement for `RtBvhHeapAlloc` (`+0x0075440`):
+/// - When `direct_heap2 != 0` (the persistent 500 MiB `RtBvhHeap` slab
+///   `qword_1475A47E8`): allocates via `alloc_heap2_wc_raw(size, 0x100)` and
+///   registers the whole slab as `cpu_access = 0` (100% GPU-only) in
+///   `recomp_mem`.
+/// - When `direct_heap2 == 0` (individual BLAS sub-allocations inside
+///   `qword_148420808`): calls `sub_140104070(qword_148420808, size, 0x100)`
+///   without evicting the enclosing 500 MiB slab entry in `recomp_mem`.
+unsafe extern "win64" fn recomp_rt_bvh_alloc(size: u64, direct_heap2: u8) -> *mut u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `sub_140075440`.
+    unsafe {
+        if direct_heap2 != 0 {
+            let ptr = alloc_heap2_wc_raw(base, size, 0x100);
+            if !ptr.is_null() && size > 0 {
+                STATS.mem_allocs.fetch_add(1, Relaxed);
+                fire_on_alloc(ptr, size, 0, 0);
+            }
+            ptr
+        } else {
+            let heap = ((base + RT_BVH_HEAP_GLOBAL_RVA) as *const *mut u8).read();
+            let sub_alloc: HeapObjAllocFn = std::mem::transmute(base + RT_BVH_SUB_ALLOC_RVA);
+            sub_alloc(heap, size, 0x100)
+        }
+    }
+}
+
+/// Whether extended non-`Heap0or2` allocator hooks (`ALLOC_HEAP2_WC`,
+/// `FREE_HEAP2_WC`, `RtBvhHeapAlloc`) are enabled (`VICTORY_RECOMP_MEM_EXT`,
+/// default ON; `=0` disables).
+pub fn ext_enabled() -> bool {
+    std::env::var_os("VICTORY_RECOMP_MEM_EXT").is_none_or(|v| v != "0")
+}
+
+/// Installs Heap 0/2 resource allocator & deallocator detours (and, unless
+/// `VICTORY_RECOMP_MEM_EXT=0`, the extended `ALLOC_HEAP2_WC`/`FREE_HEAP2_WC`
+/// and `RtBvhHeapAlloc` detours).
+///
+/// # Safety
+/// The title image of `size` bytes at `base` stays mapped and no thread runs
+/// its code yet. `callbacks` must contain 0 or valid `'static` function pointers
+/// matching [`OnAllocFn`] / [`OnFreeFn`].
+#[cfg(windows)]
+pub(crate) unsafe fn install(
+    base: usize,
+    size: usize,
+    callbacks: Callbacks,
+    pool: &mut super::DetourPool,
+) -> bool {
+    let core_targets = [
+        FunctionTarget {
+            name: "vic_AllocResourceMemoryFromHeap0or2",
+            offset: ALLOC_HEAP0OR2_RVA,
+            prologue: ALLOC_HEAP0OR2_PROLOGUE,
+            replacement: recomp_alloc_heap0or2 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "vic_FreeResourceMemoryFromHeap0or2",
+            offset: FREE_HEAP0OR2_RVA,
+            prologue: FREE_HEAP0OR2_PROLOGUE,
+            replacement: recomp_free_heap0or2 as *const () as usize,
+        },
+    ];
+
+    for target in &core_targets {
+        // SAFETY: delegated to caller.
+        let check = unsafe { super::verify_target(base, size, target) };
+        if check != RecompStatus::Done {
+            tracing::warn!(func = target.name, offset = format_args!("{:#x}", target.offset), ?check, "surgical recomp [mem]: target did not verify");
+            return false;
+        }
+    }
+
+    IMAGE_BASE.store(base, Release);
+    ON_ALLOC_CB.store(callbacks.on_alloc, Release);
+    ON_FREE_CB.store(callbacks.on_free, Release);
+    HEAP2_DIRECT_HOOKED.store(false, Release);
+
+    for target in &core_targets {
+        // SAFETY: verified above, no thread executing title code yet.
+        let status = unsafe { super::install_detour(base, size, pool, target) };
+        if status != RecompStatus::Done {
+            tracing::warn!(func = target.name, ?status, "surgical recomp [mem]: failed installing detour");
+            return false;
+        }
+        tracing::info!(func = target.name, offset = format_args!("{:#x}", target.offset), "surgical recomp [mem]: replaced");
+    }
+
+    if ext_enabled() {
+        let ext_targets = [
+            FunctionTarget {
+                name: "vic_alloc_heap2_wc",
+                offset: ALLOC_HEAP2_WC_RVA,
+                prologue: ALLOC_HEAP2_WC_PROLOGUE,
+                replacement: recomp_alloc_heap2_wc as *const () as usize,
+            },
+            FunctionTarget {
+                name: "vic_free_heap2_wc",
+                offset: FREE_HEAP2_WC_RVA,
+                prologue: FREE_HEAP2_WC_PROLOGUE,
+                replacement: recomp_free_heap2_wc as *const () as usize,
+            },
+            FunctionTarget {
+                name: "RtBvhHeapAlloc",
+                offset: RT_BVH_ALLOC_RVA,
+                prologue: RT_BVH_ALLOC_PROLOGUE,
+                replacement: recomp_rt_bvh_alloc as *const () as usize,
+            },
+        ];
+        let all_ok = ext_targets
+            .iter()
+            .all(|t| unsafe { super::verify_target(base, size, t) } == RecompStatus::Done);
+        if all_ok {
+            // Set `HEAP2_DIRECT_HOOKED` before patching `+0x221ad20`/`+0x2472ef0`
+            // so `alloc_heap2_wc_raw` / `free_heap2_wc_raw` never recurse.
+            HEAP2_DIRECT_HOOKED.store(true, Release);
+            let mut installed = 0usize;
+            for target in &ext_targets {
+                // SAFETY: verified above, no thread executing title code yet.
+                let status = unsafe { super::install_detour(base, size, pool, target) };
+                if status == RecompStatus::Done {
+                    installed += 1;
+                    tracing::info!(func = target.name, offset = format_args!("{:#x}", target.offset), "surgical recomp [mem]: replaced");
+                } else {
+                    tracing::warn!(func = target.name, ?status, "surgical recomp [mem]: failed installing ext detour");
+                }
+            }
+            tracing::info!(installed, total = ext_targets.len(), "surgical recomp [mem]: extended Heap 2 WC & RtBvhHeap hooks active");
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[allow(clippy::unusual_byte_groupings)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_size_align_matches_title_logic() {
+        // cpu_access bit 0 clear (0 = GPU-only, 2 = CPU-read): unchanged.
+        assert_eq!(effective_size_align(0, 100, 16), (100, 16));
+        assert_eq!(effective_size_align(2, 100, 16), (100, 16));
+        assert_eq!(effective_size_align(0, 4096, 4096), (4096, 4096));
+        // cpu_access bit 0 set (1 = CPU-write, 3 = CPU-RW): size rounded to 128, align >= 128 if < 129.
+        assert_eq!(effective_size_align(1, 1, 16), (128, 128));
+        assert_eq!(effective_size_align(1, 128, 128), (128, 128));
+        assert_eq!(effective_size_align(1, 129, 256), (256, 256));
+        assert_eq!(effective_size_align(3, 500, 64), (512, 128));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alloc_and_free_route_to_heap0_heap2_and_invoke_callbacks() {
+        use std::sync::atomic::{AtomicU8, AtomicU64};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+
+        static LAST_ALLOC: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+        static LAST_ACCESS: AtomicU8 = AtomicU8::new(0xff);
+        static LAST_HEAP: AtomicU8 = AtomicU8::new(0xff);
+        static LAST_FREE: AtomicU64 = AtomicU64::new(0);
+        static HEAP2_CALLS: AtomicU64 = AtomicU64::new(0);
+        static HEAP0_CALLS: AtomicU64 = AtomicU64::new(0);
+        static FREE2_CALLS: AtomicU64 = AtomicU64::new(0);
+        static FREE0_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        extern "win64" fn fake_alloc_h2(sz: u64, _align: u64) -> *mut u8 {
+            HEAP2_CALLS.fetch_add(1, Relaxed);
+            (0xd5000_0000u64 + sz) as *mut u8
+        }
+        extern "win64" fn fake_alloc_h0(sz: u64, _align: u64) -> *mut u8 {
+            HEAP0_CALLS.fetch_add(1, Relaxed);
+            (0xd0010_0000u64 + sz) as *mut u8
+        }
+        extern "win64" fn fake_check_special(ptr: *mut u8) -> u8 {
+            u8::from(ptr as u64 == 0x1111)
+        }
+        extern "win64" fn fake_free_h2(_ptr: *mut u8) {
+            FREE2_CALLS.fetch_add(1, Relaxed);
+        }
+        extern "win64" fn fake_free_h0(_ptr: *mut u8) {
+            FREE0_CALLS.fetch_add(1, Relaxed);
+        }
+        extern "system" fn cb_alloc(addr: u64, len: u64, access: u8, heap: u8) {
+            LAST_ALLOC[0].store(addr, Relaxed);
+            LAST_ALLOC[1].store(len, Relaxed);
+            LAST_ACCESS.store(access, Relaxed);
+            LAST_HEAP.store(heap, Relaxed);
+        }
+        extern "system" fn cb_free(addr: u64) {
+            LAST_FREE.store(addr, Relaxed);
+        }
+
+        let img_size = 0x300_0000usize;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for rva in [
+                ALLOC_HEAP2_WC_RVA,
+                ALLOC_HEAP0_CACHED_RVA,
+                CHECK_SPECIAL_POOL_RVA,
+                FREE_HEAP2_WC_RVA,
+                FREE_HEAP0_CACHED_RVA,
+            ] {
+                let page = (base + rva) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+
+            let put = |rva: usize, target: usize| {
+                let s = super::super::tail_jump_stub(target);
+                std::ptr::copy_nonoverlapping(s.as_ptr(), (base + rva) as *mut u8, s.len());
+            };
+            put(ALLOC_HEAP2_WC_RVA, fake_alloc_h2 as *const () as usize);
+            put(ALLOC_HEAP0_CACHED_RVA, fake_alloc_h0 as *const () as usize);
+            put(CHECK_SPECIAL_POOL_RVA, fake_check_special as *const () as usize);
+            put(FREE_HEAP2_WC_RVA, fake_free_h2 as *const () as usize);
+            put(FREE_HEAP0_CACHED_RVA, fake_free_h0 as *const () as usize);
+
+            let prev_base = IMAGE_BASE.swap(base, Release);
+            let prev_a = ON_ALLOC_CB.swap(cb_alloc as *const () as usize, Release);
+            let prev_f = ON_FREE_CB.swap(cb_free as *const () as usize, Release);
+            let prev_h2 = HEAP2_DIRECT_HOOKED.swap(false, Release);
+
+            // Size 0 -> null, no alloc calls.
+            assert!(recomp_alloc_heap0or2(0, 1, 0, 16).is_null());
+            assert_eq!(HEAP2_CALLS.load(Relaxed), 0);
+
+            // Heap 2 (heap_bits=1), cpu_access=0 (GPU-only).
+            let p1 = recomp_alloc_heap0or2(0, 1, 0x8000, 4096);
+            assert_eq!(p1 as u64, 0xd5000_8000);
+            assert_eq!(HEAP2_CALLS.load(Relaxed), 1);
+            assert_eq!(LAST_ALLOC[0].load(Relaxed), 0xd5000_8000);
+            assert_eq!(LAST_ALLOC[1].load(Relaxed), 0x8000);
+            assert_eq!(LAST_ACCESS.load(Relaxed), 0);
+            assert_eq!(LAST_HEAP.load(Relaxed), 1);
+
+            // Heap 0 (heap_bits=2), cpu_access=3 (CPU-RW) -> size rounded to 128.
+            let p2 = recomp_alloc_heap0or2(3, 2, 100, 16);
+            assert_eq!(p2 as u64, 0xd0010_0080);
+            assert_eq!(HEAP0_CALLS.load(Relaxed), 1);
+            assert_eq!(LAST_ALLOC[1].load(Relaxed), 128);
+            assert_eq!(LAST_ACCESS.load(Relaxed), 3);
+
+            // Special pool pointer skips free & callback.
+            recomp_free_heap0or2(1, 0x1111 as *mut u8);
+            assert_eq!(FREE2_CALLS.load(Relaxed), 0);
+            assert_eq!(LAST_FREE.load(Relaxed), 0);
+
+            // Normal Heap 2 & Heap 0 frees invoke callback and underlying freer.
+            recomp_free_heap0or2(1, p1);
+            assert_eq!(FREE2_CALLS.load(Relaxed), 1);
+            assert_eq!(LAST_FREE.load(Relaxed), p1 as u64);
+
+            recomp_free_heap0or2(2, p2);
+            assert_eq!(FREE0_CALLS.load(Relaxed), 1);
+            assert_eq!(LAST_FREE.load(Relaxed), p2 as u64);
+
+            IMAGE_BASE.store(prev_base, Release);
+            ON_ALLOC_CB.store(prev_a, Release);
+            ON_FREE_CB.store(prev_f, Release);
+            HEAP2_DIRECT_HOOKED.store(prev_h2, Release);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ext_heap2_and_rt_bvh_alloc_classify_slab_and_direct_wc() {
+        use std::sync::atomic::{AtomicU8, AtomicU64};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+
+        static LAST_ALLOC: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+        static LAST_ACCESS: AtomicU8 = AtomicU8::new(0xff);
+        static LAST_FREE: AtomicU64 = AtomicU64::new(0);
+        static RAW_FREES: AtomicU64 = AtomicU64::new(0);
+        static FAKE_HEAP_OBJ: [usize; 1] = [0];
+
+        extern "win64" fn fake_get_heap(_pool: u32, id: u8) -> *mut u8 {
+            assert_eq!(id, 2);
+            (&raw const FAKE_HEAP_OBJ) as *mut u8
+        }
+        extern "win64" fn fake_heap_alloc(_heap: *mut u8, sz: u64, _align: u64) -> *mut u8 {
+            (0xd8000_0000u64 + sz) as *mut u8
+        }
+        extern "win64" fn fake_sub_alloc(_heap: *mut u8, sz: u64, align: u64) -> *mut u8 {
+            assert_eq!(align, 0x100);
+            (0xd9000_0000u64 + sz) as *mut u8
+        }
+        extern "win64" fn fake_heap_free(heap: *mut u8, _ptr: *mut u8) {
+            assert_eq!(heap, (&raw const FAKE_HEAP_OBJ) as *mut u8);
+            RAW_FREES.fetch_add(1, Relaxed);
+        }
+        extern "system" fn cb_alloc(addr: u64, len: u64, access: u8, _heap: u8) {
+            LAST_ALLOC[0].store(addr, Relaxed);
+            LAST_ALLOC[1].store(len, Relaxed);
+            LAST_ACCESS.store(access, Relaxed);
+        }
+        extern "system" fn cb_free(addr: u64) {
+            LAST_FREE.store(addr, Relaxed);
+        }
+
+        let img_size = 0x850_0000usize;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for rva in [
+                GET_HEAP_RVA,
+                HEAP_ALLOC_IMPL_RVA,
+                HEAP_FREE_IMPL_RVA,
+                RT_BVH_SUB_ALLOC_RVA,
+                RT_BVH_HEAP_GLOBAL_RVA,
+            ] {
+                let page = (base + rva) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+            let put = |rva: usize, target: usize| {
+                let s = super::super::tail_jump_stub(target);
+                std::ptr::copy_nonoverlapping(s.as_ptr(), (base + rva) as *mut u8, s.len());
+            };
+            put(GET_HEAP_RVA, fake_get_heap as *const () as usize);
+            put(HEAP_ALLOC_IMPL_RVA, fake_heap_alloc as *const () as usize);
+            put(HEAP_FREE_IMPL_RVA, fake_heap_free as *const () as usize);
+            put(RT_BVH_SUB_ALLOC_RVA, fake_sub_alloc as *const () as usize);
+
+            let mut dummy_sub_heap = 0usize;
+            ((base + RT_BVH_HEAP_GLOBAL_RVA) as *mut *mut u8)
+                .write((&raw mut dummy_sub_heap) as *mut u8);
+
+            let prev_base = IMAGE_BASE.swap(base, Release);
+            let prev_a = ON_ALLOC_CB.swap(cb_alloc as *const () as usize, Release);
+            let prev_f = ON_FREE_CB.swap(cb_free as *const () as usize, Release);
+            let prev_h2 = HEAP2_DIRECT_HOOKED.swap(true, Release);
+
+            // 1. Direct Heap 2 WC alloc registers cpu_access=1 (no_readback in mode 2).
+            let p_wc = recomp_alloc_heap2_wc(0x3a_0000, 0x100);
+            assert_eq!(p_wc as u64, 0xd803a_0000);
+            assert_eq!(LAST_ACCESS.load(Relaxed), 1);
+            assert_eq!(LAST_ALLOC[1].load(Relaxed), 0x3a_0000);
+
+            // 2. Direct Heap 2 WC free invokes callback and underlying Heap 2 freer.
+            recomp_free_heap2_wc(p_wc);
+            assert_eq!(LAST_FREE.load(Relaxed), p_wc as u64);
+            assert_eq!(RAW_FREES.load(Relaxed), 1);
+
+            // 3. RtBvhHeapAlloc slab (direct_heap2=1) registers cpu_access=0 (GPU-only).
+            let p_slab = recomp_rt_bvh_alloc(0x1f40_0000, 1);
+            assert_eq!(p_slab as u64, 0xd9f40_0000);
+            assert_eq!(LAST_ACCESS.load(Relaxed), 0);
+            assert_eq!(LAST_ALLOC[1].load(Relaxed), 0x1f40_0000);
+
+            // 4. RtBvhHeapAlloc sub-alloc (direct_heap2=0) does NOT clobber the slab entry.
+            LAST_ALLOC[0].store(0, Relaxed);
+            let p_blas = recomp_rt_bvh_alloc(0x4000, 0);
+            assert_eq!(p_blas as u64, 0xd9000_4000);
+            assert_eq!(LAST_ALLOC[0].load(Relaxed), 0);
+
+            IMAGE_BASE.store(prev_base, Release);
+            ON_ALLOC_CB.store(prev_a, Release);
+            ON_FREE_CB.store(prev_f, Release);
+            HEAP2_DIRECT_HOOKED.store(prev_h2, Release);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}

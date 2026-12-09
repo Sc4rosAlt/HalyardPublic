@@ -15,29 +15,6 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
-/// A KLBF Lab setting `KLBF_<name>`, or `VICTORY_<name>` as the projects it comes from call it: its value,
-/// the `KLBF_` one first.
-pub(crate) fn klbf(name: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(format!("KLBF_{name}")).or_else(|| std::env::var_os(format!("VICTORY_{name}")))
-}
-
-/// Whether the KLBF Lab setting `name` ([`klbf`]) is `1`.
-pub(crate) fn klbf_one(name: &str) -> bool {
-    klbf(name).is_some_and(|v| v == "1")
-}
-
-/// (KLBF Lab) A setting read under its `KLBF_` name, else under the `VICTORY_` name it has upstream.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn var(klbf: &str, victory: &str) -> Option<String> {
-    std::env::var(klbf).or_else(|_| std::env::var(victory)).ok()
-}
-
-/// [`var`] as an on/off switch that only `1` turns on (the upstream switches it names are off by default).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn one(klbf: &str, victory: &str) -> bool {
-    var(klbf, victory).is_some_and(|v| v.trim() == "1")
-}
-
 /// A switch that is on unless its variable is `0`, read once; with
 /// `VICTORY_AB` naming it (diagnostics builds, `crate::ab`), on and off while
 /// the title runs.

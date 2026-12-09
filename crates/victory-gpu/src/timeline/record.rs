@@ -350,25 +350,6 @@ pub(crate) fn title_thread() {
     }
 }
 
-/// (Halyard, 28/11) Threads of ours sampled as well: `victory-submit`, which
-/// prepares every submission and holds the frame back when it is late.
-static OURS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-
-/// This thread of ours is sampled with the title's while a timeline is
-/// recorded (it is told once, when it starts; nothing when no timeline was
-/// asked for).
-pub(crate) fn our_thread() {
-    if !wanted() {
-        return;
-    }
-    let id = thread();
-    for place in &OURS {
-        if place.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            return;
-        }
-    }
-}
-
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
 /// on a value in memory has no event of its own).
@@ -383,7 +364,7 @@ fn sample() {
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
     while on() {
-        for place in TITLES.iter().chain(&OURS) {
+        for place in &TITLES {
             let id = place.load(Ordering::Relaxed);
             if id == 0 {
                 continue;

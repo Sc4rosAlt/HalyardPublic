@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_F12, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -96,6 +100,10 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// Set on a window the title made for its pictures (a top-level one of at
+/// least 1280x720): only those get the runtime borderless toggle.
+const PICTURE: PCWSTR = w!("victory.picture");
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -110,20 +118,31 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let main = main_window(parent, style, menu);
-    // (KLBF Lab) The game window always has its taskbar button.
-    let ex_style = if main { (ex_style | wm::WS_EX_APPWINDOW) & !wm::WS_EX_TOOLWINDOW } else { ex_style };
+    let picture = is_picture_window(parent, width, height);
+    // A window made borderless at launch starts fullscreen: the first toggle
+    // goes back to the windowed style and place it would have had.
+    let windowed = windowed_start(
+        borderless_window(parent, width, height),
+        style,
+        ex_style,
+        || fit_windowed(parent, x, y, width, height),
+    );
+    let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
+    let title = if picture { w!("Halyard") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
-    if main {
-        borderless_at_start(hwnd);
-        come_forward(hwnd);
+    hook(hwnd, picture);
+    if picture {
+        super::theme::apply(hwnd);
+        remember_start(windowed);
+    }
+    if parent.is_null() {
+        apply_app_icon(hwnd);
     }
     hwnd
 }
@@ -143,22 +162,74 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let main = main_window(parent, style, menu);
-    // (KLBF Lab) The game window always has its taskbar button.
-    let ex_style = if main { (ex_style | wm::WS_EX_APPWINDOW) & !wm::WS_EX_TOOLWINDOW } else { ex_style };
+    let picture = is_picture_window(parent, width, height);
+    // A window made borderless at launch starts fullscreen: the first toggle
+    // goes back to the windowed style and place it would have had.
+    let windowed = windowed_start(
+        borderless_window(parent, width, height),
+        style,
+        ex_style,
+        || fit_windowed(parent, x, y, width, height),
+    );
+    let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
+    let title = if picture {
+        c"Halyard".as_ptr().cast()
+    } else {
+        name
+    };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
-    if main {
-        borderless_at_start(hwnd);
-        come_forward(hwnd);
+    hook(hwnd, picture);
+    if picture {
+        super::theme::apply(hwnd);
+        remember_start(windowed);
+    }
+    if parent.is_null() {
+        apply_app_icon(hwnd);
     }
     hwnd
+}
+
+/// Applies the embedded application icon (resource ID 1 in `victory.exe`) to
+/// a top-level game window. No-op in test binaries that do not link the icon.
+fn apply_app_icon(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: loads the process's embedded icon resource (if present) and assigns it to `hwnd`.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let big = wm::LoadImageW(
+            module,
+            1 as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXICON),
+            wm::GetSystemMetrics(wm::SM_CYICON),
+            wm::LR_DEFAULTCOLOR,
+        );
+        if !big.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, big as LPARAM);
+        }
+        let small = wm::LoadImageW(
+            module,
+            1 as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXSMICON),
+            wm::GetSystemMetrics(wm::SM_CYSMICON),
+            wm::LR_DEFAULTCOLOR,
+        );
+        if !small.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, small as LPARAM);
+        }
+    }
 }
 
 /// A console title sizes its window to its render target (
@@ -167,50 +238,82 @@ pub extern "system" fn CreateWindowExA(
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
-/// (KLBF Lab, 27/11) `KLBF_WINDOW_MONITOR=<n>` (the launcher's Display, 0 = the first monitor Windows
-/// lists): that monitor's work area instead of the primary's, the window always centred on it.
+///
+/// Borderless ([`borderless_window`]): the whole primary screen instead.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if borderless_window(parent, width, height)
+        && let Some((width, height)) = primary_screen()
+    {
+        tracing::info!(width, height, "title window borderless over the primary screen (VICTORY_BORDERLESS)");
+        return (0, 0, width, height);
+    }
+    fit_windowed(parent, x, y, width, height)
+}
+
+/// The primary screen's size, which a borderless window covers from (0, 0)
+/// (the launch path in [`fit`] and the runtime toggle both use it).
+fn primary_screen() -> Option<(i32, i32)> {
+    // SAFETY: plain queries. The primary screen's top left is (0, 0).
+    let screen = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
+    (screen.0 > 0 && screen.1 > 0).then_some(screen)
+}
+
+/// Where a windowed window goes: the title's, fitted to the work area and
+/// centred ([`fit`] without the borderless screen).
+fn fit_windowed(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
-    let chosen = chosen_monitor();
     // SAFETY: `area` receives the primary monitor's work area.
-    let known = match chosen {
-        Some(a) => {
-            area = a;
-            1
-        }
-        None => unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) },
-    };
+    let known =
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
     let limit = window_limit();
     let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 || width <= 0 || height <= 0 || (fitted == (width, height) && chosen.is_none()) {
+    if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
     tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
-    centred(&area, fitted)
+    let (w, h) = fitted;
+    let left = area.left + (area.right - area.left - w) / 2;
+    let top = area.top + (area.bottom - area.top - h) / 2;
+    (left, top, w, h)
 }
 
-/// A window of `size` centred on `area` (left, top, width, height).
-fn centred(area: &RECT, (w, h): (i32, i32)) -> (i32, i32, i32, i32) {
-    (area.left + (area.right - area.left - w) / 2, area.top + (area.bottom - area.top - h) / 2, w, h)
+/// Whether a window the title makes becomes borderless over the primary
+/// screen (`VICTORY_BORDERLESS=1`, [`victory_gpu::borderless`]): a top-level
+/// one of at least 1280x720, the size of its pictures (3840x2160).
+fn borderless_window(parent: HWND, width: i32, height: i32) -> bool {
+    victory_gpu::borderless() && is_picture_window(parent, width, height)
 }
 
-/// The work area of the monitor `KLBF_WINDOW_MONITOR` names, in the order Windows lists them; `None`
-/// when unset or gone.
-fn chosen_monitor() -> Option<RECT> {
-    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
-    let n: usize = std::env::var("KLBF_WINDOW_MONITOR").ok()?.trim().parse().ok()?;
-    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
-        // SAFETY: `list` is the vector below, alive during the call.
-        unsafe { (*(list as *mut Vec<HMONITOR>)).push(m) };
-        1
+fn is_picture_window(parent: HWND, width: i32, height: i32) -> bool {
+    parent.is_null() && width >= 1280 && height >= 720
+}
+
+/// The title's styles, or for a borderless window ([`borderless_window`])
+/// a popup without a frame (that can still be minimized and closed from the
+/// taskbar).
+fn borderless_style(parent: HWND, ex_style: u32, style: u32, width: i32, height: i32) -> (u32, u32) {
+    if !borderless_window(parent, width, height) {
+        return (ex_style, style);
     }
-    let mut list: Vec<HMONITOR> = Vec::new();
-    // SAFETY: the callback only pushes into `list`; then a plain query.
-    unsafe {
-        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &raw mut list as LPARAM);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
-        (GetMonitorInfoW(*list.get(n)?, &mut info) != 0).then_some(info.rcWork)
-    }
+    popup_styles(ex_style, style)
+}
+
+/// The extended styles of a frame's edges, which a borderless popup drops and
+/// a window gets back.
+const EDGE_BITS: u32 =
+    wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE;
+
+fn popup_styles(ex_style: u32, style: u32) -> (u32, u32) {
+    let kept = style & (wm::WS_VISIBLE | wm::WS_CLIPCHILDREN | wm::WS_CLIPSIBLINGS);
+    (
+        popup_ex_style(ex_style),
+        wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | kept,
+    )
+}
+
+/// `ex_style` without the frame's edges: what a borderless popup keeps.
+fn popup_ex_style(ex_style: u32) -> u32 {
+    ex_style & !EDGE_BITS
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
@@ -269,291 +372,23 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// (KLBF Lab, 27/11) The title's main window: the first top-level window with a caption and no menu.
-fn main_window(parent: HWND, style: u32, menu: HMENU) -> bool {
-    static SEEN: AtomicBool = AtomicBool::new(false);
-    let top = parent.is_null() && style & wm::WS_CHILD == 0 && style & wm::WS_CAPTION == wm::WS_CAPTION && menu.is_null();
-    top && !SEEN.swap(true, Ordering::Relaxed)
-}
+/// The properties [`hook`] puts on a window, removed as the window goes.
+const HOOK_PROPS: [PCWSTR; 2] = [TITLE_PROC, PICTURE];
 
-/// (KLBF Lab, 27/11) Borderless fullscreen: the window without its frame, on its monitor,
-/// keeping the picture's proportions (`letterbox`; black bars from a backdrop window behind it). The
-/// swap chain and output keep their size (scaled into the window). Alt+Enter toggles it; the window's
-/// place, style and menu come back. `KLBF_BORDERLESS=1` (the launcher's Display mode) starts in it.
-struct Borderless {
-    style: isize,
-    rect: RECT,
-    menu: usize,
-    backdrop: usize,
-}
-
-static BORDERLESS: Mutex<Option<Borderless>> = Mutex::new(None);
-
-fn borderless_at_start(hwnd: HWND) {
-    if std::env::var("KLBF_BORDERLESS").is_ok_and(|v| v.trim() == "1") && !victory_gpu::klbf_bench::active() {
-        toggle_borderless(hwnd);
-    }
-}
-
-/// (KLBF Lab, 27/11) Once the game window shows, it comes in front with the keyboard focus. Started by a
-/// hidden launcher, Windows' foreground lock kept the focus elsewhere: F8, F10, F11 and Alt+F4 did nothing
-/// until a click in the game (play.ps1 now lets us take the foreground, `AllowSetForegroundWindow`). Tried
-/// for a few seconds (the title may show or activate its window later); the log says how it went. The
-/// game also ends above its borderless backdrop (a backdrop above it hid the picture).
-fn come_forward(hwnd: HWND) {
-    let at = hwnd as usize;
-    let _ = std::thread::Builder::new().name("klbf-forward".into()).spawn(move || {
-        let hwnd = at as HWND;
-        // SAFETY: plain window calls on our window (a stale handle fails).
-        unsafe {
-            for _ in 0..600 {
-                if wm::IsWindow(hwnd) == 0 {
-                    return;
-                }
-                if wm::IsWindowVisible(hwnd) != 0 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let mut focus = false;
-            for _ in 0..50 {
-                to_front(hwnd);
-                std::thread::sleep(Duration::from_millis(100));
-                focus = has_focus(hwnd);
-                if focus {
-                    break;
-                }
-            }
-            if focus {
-                tracing::info!("KLBF Lab: game window has the keyboard focus");
-            } else {
-                tracing::warn!("KLBF Lab: game window has NOT the keyboard focus (Windows kept it elsewhere): click in the game for F8, F10 and F11");
-            }
-            above_backdrop(hwnd);
-        }
-    });
-}
-
-/// Whether the keyboard goes to `hwnd`: the foreground window, with the focus on it or one of its children.
-///
-/// # Safety
-/// `hwnd` is a window handle (a stale one fails).
-unsafe fn has_focus(hwnd: HWND) -> bool {
-    // SAFETY: plain queries.
+/// Removes [`hook`]'s properties from `hwnd` as it is destroyed, so no stale
+/// marker of ours is left on a window handle.
+fn unhook(hwnd: HWND) {
+    // SAFETY: properties this process set on a window of its own thread.
     unsafe {
-        let thread = wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-        let mut info = wm::GUITHREADINFO { cbSize: size_of::<wm::GUITHREADINFO>() as u32, ..std::mem::zeroed() };
-        let known = thread != 0 && wm::GetGUIThreadInfo(thread, &mut info) != 0;
-        known && focused(wm::GetForegroundWindow(), info.hwndFocus, hwnd, wm::IsChild(hwnd, info.hwndFocus) != 0)
-    }
-}
-
-/// The keyboard reaches `game`: it is in front and holds the focus (itself or a child, `child`).
-fn focused(front: HWND, focus: HWND, game: HWND, child: bool) -> bool {
-    !game.is_null() && front == game && (focus == game || child)
-}
-
-/// The threads whose input a call from `me` attaches to: the window's and the foreground window's, each
-/// once and never `me` itself (0: none).
-fn to_attach(me: u32, window: u32, front: u32) -> [u32; 2] {
-    let keep = |t: u32| if t != me { t } else { 0 };
-    [keep(window), if front != window { keep(front) } else { 0 }]
-}
-
-/// `hwnd` in front with the keyboard focus, from any thread: this one's input is attached for the call
-/// to the window's thread and to the foreground window's (a thread sharing the foreground's input may
-/// take it, and SetFocus works only on its own input), then detached.
-///
-/// # Safety
-/// `hwnd` is a window handle (a stale one fails).
-unsafe fn to_front(hwnd: HWND) {
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    // SAFETY: plain window calls; the threads' input is detached again.
-    unsafe {
-        let me = GetCurrentThreadId();
-        let window = wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-        let front = wm::GetWindowThreadProcessId(wm::GetForegroundWindow(), std::ptr::null_mut());
-        let attached = to_attach(me, window, front).map(|t| if t != 0 && AttachThreadInput(me, t, 1) != 0 { t } else { 0 });
-        wm::BringWindowToTop(hwnd);
-        wm::SetForegroundWindow(hwnd);
-        SetFocus(hwnd);
-        for t in attached.into_iter().filter(|&t| t != 0) {
-            AttachThreadInput(me, t, 0);
+        for prop in HOOK_PROPS {
+            wm::RemovePropW(hwnd, prop);
         }
     }
 }
 
-/// (KLBF Lab, 27/11) The borderless backdrop, if any, is below the game in the z-order: checked, put back
-/// right behind the game when it is not, and logged.
-///
-/// # Safety
-/// `game` is a window handle (a stale one fails).
-unsafe fn above_backdrop(game: HWND) {
-    let backdrop = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |b| b.backdrop) as HWND;
-    if backdrop.is_null() {
-        return;
-    }
-    // SAFETY: plain window calls on our windows.
-    unsafe {
-        if !below(game, backdrop) {
-            tracing::warn!("KLBF Lab: the borderless backdrop was above the game window; put back behind it");
-            wm::SetWindowPos(backdrop, game, 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE);
-        }
-        if below(game, backdrop) {
-            tracing::info!("KLBF Lab: game window above its borderless backdrop");
-        } else {
-            tracing::warn!("KLBF Lab: game window still under its borderless backdrop");
-        }
-    }
-}
-
-/// Whether `lower` comes after `upper` in the z-order (top to bottom).
-///
-/// # Safety
-/// Both are window handles.
-unsafe fn below(upper: HWND, lower: HWND) -> bool {
-    // SAFETY: plain queries along the z-order.
-    unsafe {
-        let mut w = wm::GetWindow(upper, wm::GW_HWNDNEXT);
-        while !w.is_null() {
-            if w == lower {
-                return true;
-            }
-            w = wm::GetWindow(w, wm::GW_HWNDNEXT);
-        }
-    }
-    false
-}
-
-/// The game window behind the backdrop: a click on the bars gives it the focus back.
-static BACKDROP_FOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// The backdrop never takes the focus; a click on it puts the game in front.
-extern "system" fn backdrop_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    const MA_NOACTIVATEANDEAT: LRESULT = 4;
-    if message == wm::WM_MOUSEACTIVATE {
-        let game = BACKDROP_FOR.load(Ordering::Relaxed) as HWND;
-        // SAFETY: our game window (a stale handle fails).
-        unsafe { to_front(game) };
-        return MA_NOACTIVATEANDEAT;
-    }
-    // SAFETY: the default handling of our window.
-    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
-}
-
-/// The largest rect of `aspect` (width, height) centred in `area`.
-fn letterbox(area: &RECT, (aw, ah): (i32, i32)) -> RECT {
-    let (w, h) = (area.right - area.left, area.bottom - area.top);
-    if aw <= 0 || ah <= 0 || w <= 0 || h <= 0 {
-        return *area;
-    }
-    let (fw, fh) = if i64::from(w) * i64::from(ah) > i64::from(h) * i64::from(aw) {
-        ((i64::from(h) * i64::from(aw) / i64::from(ah)) as i32, h)
-    } else {
-        (w, (i64::from(w) * i64::from(ah) / i64::from(aw)) as i32)
-    };
-    let (left, top) = (area.left + (w - fw) / 2, area.top + (h - fh) / 2);
-    RECT { left, top, right: left + fw, bottom: top + fh }
-}
-
-/// A black, inert window covering `area`, just behind `game`. Not owned by it: an owned window always
-/// stays above its owner, which would hide the game.
-fn backdrop(game: HWND, area: &RECT) -> HWND {
-    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
-    const CLASS: PCWSTR = w!("KLBF Lab backdrop");
-    // SAFETY: registers a plain class once (a second time fails harmlessly) and makes a window of it.
-    unsafe {
-        let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-        let class = wm::WNDCLASSW {
-            lpfnWndProc: Some(backdrop_proc),
-            hInstance: instance,
-            lpszClassName: CLASS,
-            hbrBackground: GetStockObject(BLACK_BRUSH) as _,
-            ..std::mem::zeroed()
-        };
-        wm::RegisterClassW(&class);
-        let b = wm::CreateWindowExW(
-            wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
-            CLASS,
-            w!("KLBF Lab"),
-            wm::WS_POPUP,
-            area.left,
-            area.top,
-            area.right - area.left,
-            area.bottom - area.top,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            instance,
-            std::ptr::null(),
-        );
-        if !b.is_null() {
-            BACKDROP_FOR.store(game as usize, Ordering::Relaxed);
-            // Made hidden (a visible new window goes to the top, over the game), shown right behind it.
-            wm::SetWindowPos(b, game, 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW);
-        }
-        b
-    }
-}
-
-/// Into borderless fullscreen on the window's monitor, or back to the window it was. On the window's
-/// thread (its procedure, or right after it is made).
-fn toggle_borderless(hwnd: HWND) {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    let mut state = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: our title's window, on its own thread; plain window calls.
-    unsafe {
-        if let Some(was) = state.take() {
-            if was.backdrop != 0 {
-                wm::DestroyWindow(was.backdrop as HWND);
-            }
-            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, was.style);
-            wm::SetMenu(hwnd, was.menu as HMENU);
-            let r = was.rect;
-            wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER);
-            to_front(hwnd);
-            tracing::info!("KLBF Lab: back to the window");
-            return;
-        }
-        let (mut rect, mut client) = (RECT::default(), RECT::default());
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
-        if wm::GetWindowRect(hwnd, &mut rect) == 0
-            || wm::GetClientRect(hwnd, &mut client) == 0
-            || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0
-        {
-            return;
-        }
-        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
-        let menu = wm::GetMenu(hwnd);
-        let screen = info.rcMonitor;
-        let fit = letterbox(&screen, (client.right - client.left, client.bottom - client.top));
-        let bars = fit.left != screen.left || fit.top != screen.top || fit.right != screen.right || fit.bottom != screen.bottom;
-        wm::SetMenu(hwnd, std::ptr::null_mut());
-        let popup = (style as u32 & !(wm::WS_OVERLAPPEDWINDOW)) | wm::WS_POPUP | wm::WS_VISIBLE;
-        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, popup as isize);
-        wm::SetWindowPos(hwnd, wm::HWND_TOP, fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top, wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER);
-        let backdrop = if bars { backdrop(hwnd, &screen) as usize } else { 0 };
-        to_front(hwnd);
-        *state = Some(Borderless { style, rect, menu: menu as usize, backdrop });
-        drop(state);
-        tracing::info!(left = fit.left, top = fit.top, right = fit.right, bottom = fit.bottom, "KLBF Lab: borderless fullscreen");
-        // Shown already (toggled from the keyboard): the same checks as at the start.
-        if wm::IsWindowVisible(hwnd) != 0 {
-            above_backdrop(hwnd);
-            if has_focus(hwnd) {
-                tracing::info!("KLBF Lab: game window has the keyboard focus");
-            }
-        }
-    }
-}
-
-/// (KLBF Lab) The process groups with KLBF Lab Settings under one taskbar button.
-pub fn set_app_id() {
-    victory_gpu::shell::set_app_id();
-}
-
-/// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+/// Puts our procedure in front of the title's. `picture`: the window shows
+/// the title's pictures and gets the runtime borderless toggle.
+fn hook(hwnd: HWND, picture: bool) {
     if hwnd.is_null() {
         return;
     }
@@ -562,19 +397,180 @@ fn hook(hwnd: HWND) {
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+        if picture {
+            // A non-null marker; the value is never dereferenced.
+            wm::SetPropW(hwnd, PICTURE, std::ptr::dangling_mut::<c_void>());
+        }
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    // KLBF Lab Bench: the card's close ends the title the same way.
-    victory_gpu::klbf_bench::on_exit(|| end_title("bench finished", Box::new(|| {})));
-    // KLBF Lab's F10 / F11 (and the menu's Settings / Restart): the same end, with the exit code play.ps1 reads.
-    victory_gpu::klbf_keys::on_exit(|code| {
-        EXIT_CODE.store(code as u32, Ordering::SeqCst);
-        end_title(if code == victory_gpu::klbf_keys::EXIT_SETTINGS { "KLBF Lab settings" } else { "KLBF Lab restart" }, Box::new(|| {}));
-    });
+    detach_ime(hwnd);
 }
 
-/// The process's exit code at its end ([`end`]): 0, or KLBF Lab's for the launcher.
-static EXIT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Detaches the Windows IME from `hwnd` so CJK input methods (Microsoft
+/// Pinyin, Sogou, …) never pop up candidate boxes over the game or take the
+/// keyboard from it. Opt out with `VICTORY_IME_DETACH=0`.
+///
+/// Ported from gamingwithhomie/larp #263 (GPL-3.0-or-later).
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        ime_detach_wanted(std::env::var("VICTORY_IME_DETACH").ok().as_deref())
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; a null HIMC
+    // with flags 0 detaches the IME from this window only.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
+/// Whether the switch asks for the IME detach: on unless `VICTORY_IME_DETACH`
+/// is `0`.
+fn ime_detach_wanted(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// The runtime borderless toggle's key. F11 is the diagnostics builds'
+/// single-frame recorder (`victory_gpu::flashrec`), so F12 is the default.
+const DEFAULT_BORDERLESS_KEY: Hotkey = Hotkey {
+    vk: VK_F12,
+    alt: false,
+    ctrl: false,
+    shift: false,
+};
+
+/// A virtual key and the modifiers that must be down with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hotkey {
+    vk: u16,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+}
+
+impl std::fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (down, name) in [(self.alt, "Alt"), (self.ctrl, "Ctrl"), (self.shift, "Shift")] {
+            if down {
+                f.write_str(name)?;
+                f.write_str("+")?;
+            }
+        }
+        f.write_str(&key_name(self.vk))
+    }
+}
+
+/// A key's name for the log (`F12`, `Enter`, `Space`, else its number).
+fn key_name(vk: u16) -> String {
+    match vk {
+        VK_RETURN => "Enter".to_owned(),
+        VK_SPACE => "Space".to_owned(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+/// What `VICTORY_BORDERLESS_KEY` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySpec {
+    /// The toggle is disabled.
+    Off,
+    Key(Hotkey),
+    /// Not a key specification at all.
+    Invalid,
+}
+
+/// The runtime borderless toggle's key: `VICTORY_BORDERLESS_KEY`, read once,
+/// else [`DEFAULT_BORDERLESS_KEY`]; `off` disables it; a bad value warns and
+/// keeps the default.
+fn borderless_key() -> Option<Hotkey> {
+    static CONFIGURED: std::sync::OnceLock<Option<Hotkey>> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        let Some(value) = std::env::var_os("VICTORY_BORDERLESS_KEY") else {
+            return Some(DEFAULT_BORDERLESS_KEY);
+        };
+        let value = value.to_str().unwrap_or_default().trim().to_owned();
+        if value.is_empty() {
+            return Some(DEFAULT_BORDERLESS_KEY);
+        }
+        match parse_hotkey(&value) {
+            KeySpec::Key(key) => Some(key),
+            KeySpec::Off => None,
+            KeySpec::Invalid => {
+                tracing::warn!(
+                    value,
+                    "ignoring VICTORY_BORDERLESS_KEY; expected a key (f1..f24, enter, space) with optional \
+                     alt/ctrl/shift, or off"
+                );
+                Some(DEFAULT_BORDERLESS_KEY)
+            }
+        }
+    })
+}
+
+/// Parses `f12`, `alt+enter`, `ctrl+shift+f9`, `off`, ...
+fn parse_hotkey(spec: &str) -> KeySpec {
+    let spec = spec.trim().to_ascii_lowercase();
+    if matches!(spec.as_str(), "off" | "none" | "0" | "false" | "disabled") {
+        return KeySpec::Off;
+    }
+    let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+    let Some((key, modifiers)) = parts.split_last().filter(|(key, _)| !key.is_empty()) else {
+        return KeySpec::Invalid;
+    };
+    let mut hotkey = Hotkey {
+        vk: 0,
+        alt: false,
+        ctrl: false,
+        shift: false,
+    };
+    for modifier in modifiers {
+        match *modifier {
+            "alt" => hotkey.alt = true,
+            "ctrl" | "control" => hotkey.ctrl = true,
+            "shift" => hotkey.shift = true,
+            _ => return KeySpec::Invalid,
+        }
+    }
+    hotkey.vk = if *key == "enter" || *key == "return" {
+        VK_RETURN
+    } else if *key == "space" {
+        VK_SPACE
+    } else {
+        let Some(number) = key.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) else {
+            return KeySpec::Invalid;
+        };
+        if !(1..=24).contains(&number) {
+            return KeySpec::Invalid;
+        }
+        0x70 + (number - 1)
+    };
+    KeySpec::Key(hotkey)
+}
+
+/// Whether `hotkey` is exactly the key pressed (the modifiers that are down
+/// must be the ones it asks for, and no others).
+fn hotkey_matches(hotkey: Hotkey, vk: u16, alt: bool, ctrl: bool, shift: bool) -> bool {
+    hotkey.vk == vk && hotkey.alt == alt && hotkey.ctrl == ctrl && hotkey.shift == shift
+}
+
+/// Whether `vk` is down now.
+fn key_down(vk: u16) -> bool {
+    // SAFETY: a plain key-state query.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) < 0 }
+}
+
+/// Whether `hwnd` is a window the runtime borderless toggle applies to.
+fn is_toggleable_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain property query on a window this thread owns.
+    unsafe { !wm::GetPropW(hwnd, PICTURE).is_null() }
+}
 
 extern "system" fn window_proc(
     hwnd: HWND,
@@ -582,10 +578,88 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The overlay's keys (F1 menu, F3 HUD) and, while its menu is open, the
+    // keyboard and the mouse: the title sees none of them then.
+    #[cfg(windows)]
+    if let Some(answer) = victory_gpu::overlay::input::message(hwnd as isize, message, wparam, lparam) {
+        return answer;
+    }
+    // In-world phone YouTube app: F7 quick-toggle when phone is up, and full
+    // keyboard/mouse forwarding while YouTube is open.
+    #[cfg(windows)]
+    if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
+        return answer;
+    }
+    // The KB+M layer's Raw Input sink (`VICTORY_KBM_GTA=1`): bank device
+    // counts for the mouse-look poll. No-op until the sink registered, and
+    // the message still goes to the title's procedure below.
+    #[cfg(windows)]
+    if message == wm::WM_INPUT {
+        super::gameinput::raw_mouse_input(lparam);
+    }
+    // The world map's mouse (`VICTORY_MAP_MOUSE=1`): the map's cursor follows
+    // the pointer, clicks drop or pick a waypoint, drags pan and the wheel
+    // zooms. The title still gets every message.
+    #[cfg(windows)]
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_XBUTTONUP
+            | wm::WM_MOUSEWHEEL
+    ) {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+    }
+    // No button-up messages are coming once the window loses the focus.
+    #[cfg(windows)]
+    if message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATE && (wparam & 0xffff) == 0) {
+        crate::mapmouse::on_focus_lost();
+    }
+    // The mouse wheel: one notch is one press of the `WheelUp` / `WheelDown`
+    // key a binding can name (`gameinput::wheel_moved`, #689). The title still
+    // gets the message.
+    #[cfg(windows)]
+    if message == wm::WM_MOUSEWHEEL {
+        super::gameinput::wheel_moved(((wparam >> 16) as u16) as i16);
+    }
+    // A CJK input method may re-attach itself whenever the window is focused;
+    // detach it again (a no-op unless `VICTORY_IME_DETACH=0`).
+    if message == wm::WM_SETFOCUS {
+        detach_ime(hwnd);
+    }
+    // The runtime borderless toggle (F12 by default, `VICTORY_BORDERLESS_KEY`):
+    // handled here so the title never sees the key, and only on the window
+    // that shows the pictures. Repeats are ignored; the key-up goes with it.
+    if let Some(binding) = borderless_key() {
+        let down = matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN);
+        let up = matches!(message, wm::WM_KEYUP | wm::WM_SYSKEYUP);
+        // Keyboard messages carry the virtual key in `wparam`.
+        let vk = wparam as u16;
+        if (down || up) && is_toggleable_window(hwnd) && vk == binding.vk {
+            static CONSUMED: AtomicBool = AtomicBool::new(false);
+            if down {
+                let alt = message == wm::WM_SYSKEYDOWN || key_down(VK_MENU);
+                if hotkey_matches(binding, vk, alt, key_down(VK_CONTROL), key_down(VK_SHIFT)) {
+                    CONSUMED.store(true, Ordering::Relaxed);
+                    if lparam & (1 << 30) == 0 {
+                        toggle_borderless(hwnd);
+                    }
+                    return 0;
+                }
+            } else if CONSUMED.swap(false, Ordering::Relaxed) {
+                return 0;
+            }
+        }
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        victory_gpu::klbf_bench::window_closed();
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -598,37 +672,455 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // KLBF Lab: Alt+Enter toggles borderless fullscreen (the Enter that follows as a character is eaten,
-    // or Windows beeps).
-    if (message == wm::WM_SYSKEYDOWN && wparam == 0x0D && lparam & (1 << 29) != 0 && !victory_gpu::klbf_bench::active())
-        || (message == wm::WM_SYSCHAR && wparam == 0x0D)
-    {
-        if message == wm::WM_SYSKEYDOWN && lparam & (1 << 30) == 0 {
-            toggle_borderless(hwnd);
+    // Moving the mouse (>= 4 px from the last position, so synthetic focus
+    // WM_MOUSEMOVE messages are ignored) or clicking restores the cursor after
+    // controller input auto-hid it.
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    ) {
+        let moved = if message == wm::WM_MOUSEMOVE {
+            use std::sync::atomic::AtomicI32;
+            static LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
+            static LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let px = LAST_X.load(Ordering::Relaxed);
+            let py = LAST_Y.load(Ordering::Relaxed);
+            if px == i32::MIN {
+                LAST_X.store(x, Ordering::Relaxed);
+                LAST_Y.store(y, Ordering::Relaxed);
+                false
+            } else if (x - px).abs() >= 4 || (y - py).abs() >= 4 {
+                LAST_X.store(x, Ordering::Relaxed);
+                LAST_Y.store(y, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if moved && super::gameinput::note_mouse_activity() {
+            let set_lparam = (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16);
+            // SAFETY: asynchronous post to our own window on its UI thread.
+            unsafe {
+                let _ = wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, set_lparam);
+            }
         }
-        return 0;
     }
-    // KLBF Lab: keyboard and mouse (a click takes the mouse for the camera, F9 lets it go).
-    if let Some(result) = super::gameinput::kbm_message(hwnd, message, wparam, lparam) {
-        return result;
-    }
-    // KLBF Lab: F8, F10, F11.
-    if victory_gpu::klbf_keys::on_message(message, wparam, lparam) {
-        return 0;
+    // Auto-hide the Windows cursor inside the game window's client area while
+    // GTA mouse-look lock (`~` / `F2`), Free-Cam mouse aim, physical
+    // controller usage or the menu's "Hide cursor" is active, and restore it
+    // immediately when released.
+    if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
+        static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+        if (super::gameinput::cursor_locked() || victory_gpu::overlay::hide_cursor())
+            && !victory_gpu::phone_screen::is_capturing_input()
+        {
+            CURSOR_HIDDEN.store(true, Ordering::Relaxed);
+            // SAFETY: hides the cursor only inside our client area on the UI thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
+        if CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
+            // SAFETY: let the title's procedure restore its cursor first; if it
+            // leaves none set, fall back to the standard arrow.
+            let res = unsafe {
+                let title = wm::GetPropW(hwnd, TITLE_PROC);
+                let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+                wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+            };
+            // SAFETY: runs on this window's UI thread; restores the standard
+            // arrow cursor if the title's window procedure left none set.
+            unsafe {
+                if wm::GetCursor().is_null() {
+                    let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+                    wm::SetCursor(arrow);
+                }
+            }
+            return res;
+        }
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            unhook(hwnd);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
-        // The icons the host gave the window (the game's logos) go with it.
-        if message == wm::WM_NCDESTROY {
-            victory_gpu::shell::window_destroyed(hwnd as usize);
+        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// Returns `(left, top, width, height)` of the monitor nearest to `hwnd`
+/// (falling back to the primary screen so multi-monitor windows stay on their
+/// own display when toggled to borderless fullscreen).
+fn monitor_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+    };
+    // SAFETY: plain read-only monitor query on a live HWND.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let r = info.rcMonitor;
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w > 0 && h > 0 {
+                    return Some((r.left, r.top, w, h));
+                }
+            }
         }
-        result
+    }
+    primary_screen().map(|(w, h)| (0, 0, w, h))
+}
+
+/// Borderless fullscreen over the window's current monitor, or back to the
+/// windowed style and placement, frame edges included.
+fn toggle_borderless(hwnd: HWND) {
+    let mut state = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((left, top, width, height)) = monitor_rect(hwnd) else {
+        return;
+    };
+    // SAFETY: `hwnd` is the title's picture window, on the thread that owns
+    // it; the structures are sized as the calls require.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        let mut placement: wm::WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32;
+        if wm::GetWindowPlacement(hwnd, &mut placement) == 0 {
+            return;
+        }
+        let Some(toggle) = state.press(Saved {
+            style,
+            ex_style,
+            placement,
+        }) else {
+            return;
+        };
+        match toggle {
+            Toggle::Fullscreen => {
+                let (full_ex_style, full_style) = popup_styles(ex_style, style);
+                wm::SetWindowLongW(hwnd, wm::GWL_STYLE, full_style as i32);
+                wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, full_ex_style as i32);
+                wm::SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    left,
+                    top,
+                    width,
+                    height,
+                    wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED,
+                );
+                victory_gpu::set_borderless(true);
+                tracing::info!(
+                    left,
+                    top,
+                    width,
+                    height,
+                    "borderless: fullscreen ({} toggles it back)",
+                    borderless_key().map_or("VICTORY_BORDERLESS_KEY=off".to_owned(), |key| key.to_string())
+                );
+            }
+            Toggle::Windowed(saved) => {
+                // Preserve current visibility if the window was created hidden and shown later.
+                let restored_style = saved.style | (style & wm::WS_VISIBLE);
+                wm::SetWindowLongW(hwnd, wm::GWL_STYLE, restored_style as i32);
+                wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex_style as i32);
+                wm::SetWindowPlacement(hwnd, &saved.placement);
+                wm::SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    wm::SWP_NOMOVE
+                        | wm::SWP_NOSIZE
+                        | wm::SWP_NOZORDER
+                        | wm::SWP_NOOWNERZORDER
+                        | wm::SWP_FRAMECHANGED,
+                );
+                super::theme::apply(hwnd);
+                victory_gpu::set_borderless(false);
+                tracing::info!("borderless: windowed");
+            }
+        }
+    }
+}
+
+/// The window's style and placement before borderless fullscreen.
+struct Saved {
+    style: u32,
+    ex_style: u32,
+    placement: wm::WINDOWPLACEMENT,
+}
+
+impl Saved {
+    /// The windowed style and place a window made borderless at launch would
+    /// have had: the title's own style (not the popup one) at the place
+    /// [`fit_windowed`] gives it.
+    fn windowed(style: u32, ex_style: u32, (x, y, width, height): (i32, i32, i32, i32)) -> Saved {
+        let w = width.max(640);
+        let h = height.max(360);
+        let (x, y) = if x == wm::CW_USEDEFAULT || y == wm::CW_USEDEFAULT {
+            primary_screen()
+                .map(|(sw, sh)| (((sw - w) / 2).max(0), ((sh - h) / 2).max(0)))
+                .unwrap_or((64, 64))
+        } else {
+            (x, y)
+        };
+        Saved {
+            style,
+            ex_style,
+            placement: wm::WINDOWPLACEMENT {
+                length: std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32,
+                flags: 0,
+                showCmd: wm::SW_SHOWNORMAL as u32,
+                ptMinPosition: POINT { x: 0, y: 0 },
+                ptMaxPosition: POINT { x: 0, y: 0 },
+                rcNormalPosition: RECT {
+                    left: x,
+                    top: y,
+                    right: x.saturating_add(w),
+                    bottom: y.saturating_add(h),
+                },
+            },
+        }
+    }
+}
+
+/// The windowed style and place to remember for a window that starts
+/// borderless (`None`: it starts windowed, so the first toggle goes
+/// fullscreen); `place` is asked only then.
+fn windowed_start(
+    borderless: bool,
+    style: u32,
+    ex_style: u32,
+    place: impl FnOnce() -> (i32, i32, i32, i32),
+) -> Option<Saved> {
+    borderless.then(|| Saved::windowed(style, ex_style, place()))
+}
+
+/// Which way the title's picture window is shown, as the runtime toggle sees
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowMode {
+    Windowed,
+    Borderless,
+}
+
+impl WindowMode {
+    /// The mode a toggle asks for.
+    fn other(self) -> Self {
+        match self {
+            Self::Windowed => Self::Borderless,
+            Self::Borderless => Self::Windowed,
+        }
+    }
+}
+
+/// What one press of the toggle key does.
+enum Toggle {
+    /// A windowed window goes borderless over the primary screen.
+    Fullscreen,
+    /// A borderless window goes back to this saved style and place.
+    Windowed(Saved),
+}
+
+/// The runtime borderless state machine: the windowed style and place a
+/// borderless window goes back to (`None` while the window is windowed).
+#[derive(Default)]
+struct ToggleState {
+    saved: Option<Saved>,
+}
+
+impl ToggleState {
+    /// The mode the window is in.
+    fn mode(&self) -> WindowMode {
+        match self.saved {
+            Some(_) => WindowMode::Borderless,
+            None => WindowMode::Windowed,
+        }
+    }
+
+    /// One key press: the window switches to the other mode.
+    fn press(&mut self, windowed: Saved) -> Option<Toggle> {
+        let asked = self.mode().other();
+        self.request(asked, windowed)
+    }
+
+    /// Asks for `asked`. `None` when the window is already in that mode: the
+    /// press is ignored and the saved windowed state is left untouched.
+    fn request(&mut self, asked: WindowMode, windowed: Saved) -> Option<Toggle> {
+        if asked == self.mode() {
+            return None;
+        }
+        match asked {
+            WindowMode::Borderless => {
+                self.saved = Some(windowed);
+                Some(Toggle::Fullscreen)
+            }
+            WindowMode::Windowed => self.saved.take().map(Toggle::Windowed),
+        }
+    }
+}
+
+/// The window's style and place before borderless fullscreen: `None` while
+/// the window is windowed (a toggle makes it fullscreen), `Some` while it is
+/// fullscreen (a toggle goes back). A window made borderless at launch starts
+/// with the windowed style and place it would have had.
+static BORDERLESS: Mutex<ToggleState> = Mutex::new(ToggleState { saved: None });
+
+/// Records where a picture window starts: windowed (`None`), or borderless
+/// fullscreen with the windowed style and place the first toggle goes back
+/// to (`Some`).
+fn remember_start(saved: Option<Saved>) {
+    *BORDERLESS.lock().unwrap_or_else(|e| e.into_inner()) = ToggleState { saved };
+}
+
+/// Handles F7 quick-toggle and forwards mouse/keyboard input to the embedded
+/// WebView2 YouTube phone app while it is open.
+#[cfg(windows)]
+fn phone_youtube_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    use victory_gpu::phone_screen::{self, PhoneInput};
+    const VK_F7: usize = 0x76;
+    const VK_ESCAPE: usize = 0x1B;
+
+    if message == wm::WM_KEYDOWN
+        && wparam == VK_F7
+        && (lparam & (1 << 30)) == 0
+        && phone_screen::feature_enabled()
+    {
+        phone_screen::toggle_youtube_via_f7("wm_keydown");
+        return Some(0);
+    }
+    if !phone_screen::is_capturing_input() {
+        return None;
+    }
+
+    let norm_xy = |lp: LPARAM| -> (f32, f32) {
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        // SAFETY: plain client-rect query of our window.
+        unsafe { wm::GetClientRect(hwnd, &mut rect) };
+        let w = (rect.right - rect.left).max(1) as f32;
+        let h = (rect.bottom - rect.top).max(1) as f32;
+        let x = (lp as u16 as i16) as f32;
+        let y = ((lp >> 16) as u16 as i16) as f32;
+        ((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0))
+    };
+
+    match message {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
+            if wparam == VK_ESCAPE {
+                phone_screen::set_youtube_open(false);
+                return Some(0);
+            }
+            phone_screen::push_input(PhoneInput::Key {
+                vk: wparam as u16,
+                down: true,
+            });
+            Some(0)
+        }
+        wm::WM_KEYUP | wm::WM_SYSKEYUP => {
+            phone_screen::push_input(PhoneInput::Key {
+                vk: wparam as u16,
+                down: false,
+            });
+            Some(0)
+        }
+        wm::WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam as u32)
+                && !ch.is_control()
+            {
+                phone_screen::push_input(PhoneInput::Char(ch));
+            }
+            Some(0)
+        }
+        wm::WM_MOUSEMOVE => {
+            use std::sync::atomic::AtomicU32;
+            static LAST_MOUSE_PX: AtomicU32 = AtomicU32::new(u32::MAX);
+            let px = (lparam as u16 as i16) as i32;
+            let py = ((lparam >> 16) as u16 as i16) as i32;
+            let packed = ((px as u16 as u32) << 16) | (py as u16 as u32);
+            let prev = LAST_MOUSE_PX.swap(packed, Ordering::Relaxed);
+            if prev != u32::MAX {
+                let prev_x = (prev >> 16) as u16 as i16 as i32;
+                let prev_y = (prev & 0xffff) as u16 as i16 as i32;
+                // Ignore synthetic or sub-2px WM_MOUSEMOVE so gamepad stick
+                // cursor movement never snaps back to a stationary OS cursor.
+                if (px - prev_x).abs() < 2 && (py - prev_y).abs() < 2 {
+                    return Some(0);
+                }
+            }
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::set_cursor_norm(nx, ny, true);
+            phone_screen::push_input(PhoneInput::MouseMove { nx, ny });
+            Some(0)
+        }
+        wm::WM_LBUTTONDOWN => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::set_cursor_norm(nx, ny, true);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: true,
+                right: false,
+            });
+            Some(0)
+        }
+        wm::WM_LBUTTONUP => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::set_cursor_norm(nx, ny, true);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: false,
+                right: false,
+            });
+            Some(0)
+        }
+        wm::WM_RBUTTONDOWN => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: true,
+                right: true,
+            });
+            Some(0)
+        }
+        wm::WM_RBUTTONUP => {
+            let (nx, ny) = norm_xy(lparam);
+            phone_screen::push_input(PhoneInput::MouseButton {
+                nx,
+                ny,
+                down: false,
+                right: true,
+            });
+            Some(0)
+        }
+        wm::WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            phone_screen::push_input(PhoneInput::MouseWheel { delta_y: delta });
+            Some(0)
+        }
+        _ => None,
     }
 }
 
@@ -639,8 +1131,6 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    // Before the suspend: a pad keeps rumbling after the process ends.
-    super::gameinput::stop_rumble();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -674,7 +1164,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 
 /// Runs the constrained-change routines (constrained), then the suspend
 /// routines (quiesced), as the console does when it suspends a title.
-/// The title's suspend routine waits for a state that only its
+/// Grand Theft Auto VI's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
     for &(_, routine, context) in constrain.iter().chain(suspend) {
@@ -739,11 +1229,16 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // The session's playtime before the process ends without the title's own
+    // exit path (gamingwithhomie/larp#3649).
+    victory_gpu::overlay::playtime::checkpoint();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), EXIT_CODE.load(Ordering::SeqCst)) };
+    // SAFETY: ends this process, as the console ends a suspended title. A run
+    // asked to start again from the menu leaves [`victory_core::restart::AGAIN`],
+    // which the launcher starts the game again on.
+    unsafe { TerminateProcess(GetCurrentProcess(), victory_core::restart::exit_code(0) as u32) };
 }
 
 pub(crate) fn module() -> HleModule {
@@ -767,82 +1262,6 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// (KLBF Lab) Only the title's first captioned top-level window is the game's (taskbar button, focus,
-    /// borderless); a child, a popup without caption or a later window is not.
-    #[test]
-    fn the_game_window_is_the_first_captioned_top_level_one() {
-        let null = std::ptr::null_mut();
-        assert!(!main_window(0x1234 as HWND, wm::WS_OVERLAPPEDWINDOW, null), "a child");
-        assert!(!main_window(null, wm::WS_POPUP, null), "no caption");
-        assert!(main_window(null, wm::WS_OVERLAPPEDWINDOW, null));
-        assert!(!main_window(null, wm::WS_OVERLAPPEDWINDOW, null), "once");
-    }
-
-    /// (KLBF Lab, 27/11) The keyboard reaches the game only in front with the focus on it (or a child); the
-    /// input attached for the call is the window's and the foreground's threads', each once, never ours.
-    #[test]
-    fn the_game_gets_the_keyboard_only_in_front_with_the_focus() {
-        let (game, other) = (0x10 as HWND, 0x20 as HWND);
-        assert!(focused(game, game, game, false));
-        assert!(focused(game, other, game, true), "a child of the game has it");
-        assert!(!focused(other, game, game, false), "another window in front");
-        assert!(!focused(game, std::ptr::null_mut(), game, false), "in front without the focus (the bug)");
-        assert!(!focused(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), false));
-        assert_eq!(to_attach(1, 2, 3), [2, 3]);
-        assert_eq!(to_attach(1, 2, 2), [2, 0], "the same thread once");
-        assert_eq!(to_attach(2, 2, 3), [0, 3], "never our own thread");
-        assert_eq!(to_attach(1, 2, 0), [2, 0], "no foreground window");
-    }
-
-    /// (KLBF Lab, 27/11) The z-order walk: a window made after another, then put behind it, is below it.
-    #[test]
-    fn the_backdrop_is_found_below_the_game() {
-        // SAFETY: two hidden windows of a system class, made and destroyed here.
-        unsafe {
-            let make = || wm::CreateWindowExW(0, w!("STATIC"), w!("t"), wm::WS_POPUP, 0, 0, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
-            let (game, back) = (make(), make());
-            assert!(!game.is_null() && !back.is_null());
-            wm::SetWindowPos(back, game, 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE);
-            assert!(below(game, back) && !below(back, game));
-            wm::DestroyWindow(back);
-            wm::DestroyWindow(game);
-        }
-    }
-
-    /// (KLBF Lab) Borderless fullscreen keeps the picture's proportions: bars at the sides of a wide
-    /// monitor (one left of the main one too), none on a 16:9 one.
-    #[test]
-    fn borderless_fills_the_monitor_at_the_pictures_shape() {
-        let wide = RECT { left: 0, top: 0, right: 5120, bottom: 1440 };
-        let r = letterbox(&wide, (3840, 2160));
-        assert_eq!((r.left, r.top, r.right, r.bottom), (1280, 0, 3840, 1440));
-        let left = RECT { left: -2560, top: 0, right: 0, bottom: 1440 };
-        let r = letterbox(&left, (2560, 1440));
-        assert_eq!((r.left, r.top, r.right, r.bottom), (-2560, 0, 0, 1440));
-        let tall = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
-        let r = letterbox(&tall, (1920, 1080));
-        assert_eq!((r.left, r.top, r.right, r.bottom), (0, 60, 1920, 1140));
-        let r = letterbox(&wide, (0, 0));
-        assert_eq!(r.right, 5120, "no client size: the whole monitor");
-    }
-
-    /// (KLBF Lab) A 3840x2160 window on a 2560x1440 monitor left of the primary (negative x), and on a
-    /// 5120x1440 primary: shrunk to fit, the same proportions, centred on it.
-    #[test]
-    fn a_window_is_centred_on_the_chosen_monitor() {
-        let left = RECT { left: -2560, top: 0, right: 0, bottom: 1400 };
-        let (w, h) = fit_with_limit(&left, 3840, 2160, None);
-        assert!(w <= 2560 && h <= 1400 && (w * 9 - h * 16).abs() <= 16, "{w}x{h}");
-        let (x, y, ..) = centred(&left, (w, h));
-        assert_eq!((x, y), (-2560 + (2560 - w) / 2, (1400 - h) / 2));
-        assert!(x >= -2560 && x + w <= 0, "inside the left monitor");
-        let wide = RECT { left: 0, top: 0, right: 5120, bottom: 1400 };
-        let (w, h) = fit_with_limit(&wide, 3840, 2160, None);
-        let (x, ..) = centred(&wide, (w, h));
-        assert_eq!(x, (5120 - w) / 2);
-        assert_eq!(centred(&wide, (800, 600)), (2160, 400, 800, 600), "a window that fits: centred, its size kept");
-    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 
@@ -910,6 +1329,36 @@ mod tests {
             fit_into(&area, wm::CW_USEDEFAULT, 0),
             (wm::CW_USEDEFAULT, 0)
         );
+    }
+
+    /// The ultrawide case: the title's 3840x2160 on a 5120x2160 screen,
+    /// work area 5120x2112 (taskbar), keeps 16:9 in a window, a little
+    /// smaller than the picture.
+    #[test]
+    fn a_4k_window_on_an_ultrawide_screen_keeps_16_9() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 5120,
+            bottom: 2112,
+        };
+        assert_eq!(fit_into(&area, 3840, 2160), (3754, 2112));
+    }
+
+    /// Borderless: the title's own window loses its frame (but can still be
+    /// minimized and closed); small or child windows keep theirs.
+    #[test]
+    fn borderless_windows_are_popups_without_edges() {
+        let null = std::ptr::null_mut();
+        assert!(is_picture_window(null, 3840, 2160));
+        assert!(is_picture_window(null, 1280, 720));
+        assert!(!is_picture_window(null, 640, 480));
+        assert!(!is_picture_window(0x10 as HWND, 3840, 2160));
+        let overlapped = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN;
+        let (ex, style) = popup_styles(wm::WS_EX_WINDOWEDGE | wm::WS_EX_APPWINDOW, overlapped);
+        assert_eq!(ex, wm::WS_EX_APPWINDOW);
+        assert_eq!(style, wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN);
+        assert_eq!(style & (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX), 0);
     }
 
     #[test]
@@ -998,6 +1447,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn picture_windows_are_titled_revictory() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("Original Title"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut text = [0u16; 32];
+        // SAFETY: our window; the buffer holds 32 characters.
+        unsafe {
+            let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "Halyard");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The IME detach is on unless the switch says `0`.
+    #[test]
+    fn the_ime_detach_switch_is_on_unless_asked_off() {
+        assert!(ime_detach_wanted(None));
+        assert!(ime_detach_wanted(Some("1")));
+        assert!(ime_detach_wanted(Some("yes")));
+        assert!(!ime_detach_wanted(Some("0")));
+        assert!(!ime_detach_wanted(Some(" 0 ")));
+    }
+
+    /// A hooked window takes focus with the IME detached and still reaches
+    /// the title's procedure (and is destroyed) as before.
+    #[test]
+    fn a_focused_window_still_reaches_the_title_procedure() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("focus"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread, so the message is handled
+        // before SendMessageW returns.
+        unsafe {
+            wm::SendMessageW(hwnd, wm::WM_SETFOCUS, 0, 0);
+            assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
     thread_local! {
         /// The system commands `recording` received, low four bits cleared.
         static COMMANDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1056,5 +1571,304 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn the_borderless_key_parses() {
+        assert_eq!(
+            parse_hotkey("f12"),
+            KeySpec::Key(Hotkey {
+                vk: VK_F12,
+                alt: false,
+                ctrl: false,
+                shift: false
+            })
+        );
+        assert_eq!(
+            parse_hotkey(" F11 "),
+            KeySpec::Key(Hotkey {
+                vk: 0x7A,
+                alt: false,
+                ctrl: false,
+                shift: false
+            })
+        );
+        assert_eq!(
+            parse_hotkey("Alt+Enter"),
+            KeySpec::Key(Hotkey {
+                vk: VK_RETURN,
+                alt: true,
+                ctrl: false,
+                shift: false
+            })
+        );
+        assert_eq!(
+            parse_hotkey("ctrl + shift + f9"),
+            KeySpec::Key(Hotkey {
+                vk: 0x78,
+                alt: false,
+                ctrl: true,
+                shift: true
+            })
+        );
+        assert_eq!(
+            parse_hotkey("space"),
+            KeySpec::Key(Hotkey {
+                vk: VK_SPACE,
+                alt: false,
+                ctrl: false,
+                shift: false
+            })
+        );
+        for off in ["off", "none", "0", "false", "disabled"] {
+            assert_eq!(parse_hotkey(off), KeySpec::Off, "{off}");
+        }
+        for bad in ["", "f0", "f25", "alt+", "hyper+f1", "f1+alt", "enter+alt", "f+1"] {
+            assert_eq!(parse_hotkey(bad), KeySpec::Invalid, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_borderless_key_needs_exactly_its_modifiers() {
+        let f12 = Hotkey {
+            vk: VK_F12,
+            alt: false,
+            ctrl: false,
+            shift: false,
+        };
+        assert!(hotkey_matches(f12, VK_F12, false, false, false));
+        assert!(!hotkey_matches(f12, VK_F12, true, false, false), "Alt+F12");
+        assert!(!hotkey_matches(f12, VK_F12, false, true, false), "Ctrl+F12");
+        assert!(!hotkey_matches(f12, VK_F12, false, false, true), "Shift+F12");
+        assert!(!hotkey_matches(f12, 0x7A, false, false, false), "F11 is the recorder");
+        let alt_enter = Hotkey {
+            vk: VK_RETURN,
+            alt: true,
+            ctrl: false,
+            shift: false,
+        };
+        assert!(hotkey_matches(alt_enter, VK_RETURN, true, false, false));
+        assert!(!hotkey_matches(alt_enter, VK_RETURN, false, false, false), "plain Enter");
+        // F11 is the diagnostics frame recorder: the default must not be it.
+        assert_eq!(DEFAULT_BORDERLESS_KEY.vk, VK_F12);
+        assert_ne!(DEFAULT_BORDERLESS_KEY.vk, 0x7A);
+    }
+
+    #[test]
+    fn only_picture_windows_get_the_borderless_toggle() {
+        let null = std::ptr::null_mut();
+        let picture = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("picture"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        let small = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("small"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!picture.is_null());
+        assert!(!small.is_null());
+        // SAFETY: windows this test made, on this thread.
+        unsafe {
+            assert!(is_toggleable_window(picture));
+            assert!(!is_toggleable_window(small));
+            wm::DestroyWindow(picture);
+            wm::DestroyWindow(small);
+        }
+    }
+
+    #[test]
+    fn a_borderless_launch_saves_the_windowed_style_and_place() {
+        let style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let ex_style = wm::WS_EX_WINDOWEDGE | wm::WS_EX_ACCEPTFILES;
+        let saved = windowed_start(true, style, ex_style, || (10, 20, 1280, 720))
+            .expect("a borderless launch starts fullscreen");
+        // What the first toggle goes back to is the title's windowed style
+        // and place, not the popup style and screen rect it was made with.
+        assert_eq!(saved.style, style);
+        assert_eq!(saved.style & wm::WS_POPUP, 0);
+        assert_eq!(saved.ex_style, ex_style, "with its frame edges");
+        let place = saved.placement;
+        assert_eq!(place.length, std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32);
+        assert_eq!(place.showCmd, wm::SW_SHOWNORMAL as u32);
+        let rect = place.rcNormalPosition;
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (10, 20, 1290, 740)
+        );
+        // A windowed launch is windowed: its first toggle goes fullscreen.
+        assert!(windowed_start(false, style, ex_style, || unreachable!("not asked")).is_none());
+    }
+
+    #[test]
+    fn borderless_fullscreen_drops_and_gives_back_the_frame_edges() {
+        let edged = wm::WS_EX_WINDOWEDGE
+            | wm::WS_EX_CLIENTEDGE
+            | wm::WS_EX_STATICEDGE
+            | wm::WS_EX_DLGMODALFRAME
+            | wm::WS_EX_ACCEPTFILES
+            | wm::WS_EX_TOPMOST;
+        let full = popup_ex_style(edged);
+        assert_eq!(full & EDGE_BITS, 0, "no frame edge in borderless fullscreen");
+        for kept in [wm::WS_EX_ACCEPTFILES, wm::WS_EX_TOPMOST] {
+            assert_ne!(full & kept, 0, "{kept:#x} kept");
+        }
+        // Applying the mask again changes nothing.
+        assert_eq!(popup_ex_style(full), full);
+        // The windowed state saved before fullscreen holds the edges back.
+        let saved = Saved::windowed(0, edged, (0, 0, 1, 1));
+        assert_eq!(saved.ex_style & EDGE_BITS, EDGE_BITS);
+    }
+
+    #[test]
+    fn the_borderless_key_is_named_in_the_log() {
+        let f12 = Hotkey {
+            vk: VK_F12,
+            alt: false,
+            ctrl: false,
+            shift: false,
+        };
+        assert_eq!(f12.to_string(), "F12");
+        let alt_enter = Hotkey {
+            vk: VK_RETURN,
+            alt: true,
+            ctrl: false,
+            shift: false,
+        };
+        assert_eq!(alt_enter.to_string(), "Alt+Enter");
+        let chord = Hotkey {
+            vk: 0x70,
+            alt: true,
+            ctrl: true,
+            shift: true,
+        };
+        assert_eq!(chord.to_string(), "Alt+Ctrl+Shift+F1");
+        assert_eq!(key_name(VK_SPACE), "Space");
+        assert_eq!(key_name(0x41), "0x41");
+    }
+
+    #[test]
+    fn the_hook_props_are_removed_as_the_window_goes() {
+        let picture = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("props"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!picture.is_null());
+        // SAFETY: a window this test made, on this thread.
+        unsafe {
+            for prop in HOOK_PROPS {
+                assert!(!wm::GetPropW(picture, prop).is_null(), "set by hook");
+            }
+            let title = wm::GetPropW(picture, TITLE_PROC);
+            unhook(picture);
+            for prop in HOOK_PROPS {
+                assert!(wm::GetPropW(picture, prop).is_null(), "removed as it goes");
+            }
+            // Our procedure calls the title's; give it back before the window
+            // goes (the window's own WM_NCDESTROY does the same cleanup).
+            wm::SetPropW(picture, TITLE_PROC, title);
+            wm::DestroyWindow(picture);
+        }
+    }
+
+    /// A windowed window goes borderless, and the press that goes back
+    /// restores the windowed style and place it had before, not the
+    /// fullscreen ones it has now.
+    #[test]
+    fn the_borderless_toggle_switches_both_ways() {
+        let windowed_style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let mut state = ToggleState::default();
+        assert_eq!(state.mode(), WindowMode::Windowed);
+        let Some(Toggle::Fullscreen) = state.press(Saved::windowed(
+            windowed_style,
+            wm::WS_EX_WINDOWEDGE,
+            (10, 20, 1280, 720),
+        )) else {
+            panic!("a windowed window goes borderless");
+        };
+        assert_eq!(state.mode(), WindowMode::Borderless);
+        let Some(Toggle::Windowed(saved)) = state.press(Saved::windowed(
+            wm::WS_POPUP | wm::WS_VISIBLE,
+            0,
+            (0, 0, 1920, 1080),
+        )) else {
+            panic!("a borderless window goes back windowed");
+        };
+        assert_eq!(saved.style, windowed_style);
+        assert_eq!(saved.ex_style, wm::WS_EX_WINDOWEDGE);
+        let rect = saved.placement.rcNormalPosition;
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (10, 20, 1290, 740));
+        assert_eq!(state.mode(), WindowMode::Windowed, "back where it started");
+        // And a later press starts over from the windowed state.
+        assert!(matches!(
+            state.press(Saved::windowed(windowed_style, 0, (1, 2, 1280, 720))),
+            Some(Toggle::Fullscreen)
+        ));
+    }
+
+    /// A window made borderless at launch starts borderless: its first press
+    /// goes back to the windowed style and place remembered at creation.
+    #[test]
+    fn a_borderless_launch_toggles_to_windowed_first() {
+        let mut state = ToggleState {
+            saved: Some(Saved::windowed(wm::WS_OVERLAPPEDWINDOW, wm::WS_EX_WINDOWEDGE, (10, 20, 1280, 720))),
+        };
+        assert_eq!(state.mode(), WindowMode::Borderless);
+        let Some(Toggle::Windowed(saved)) = state.press(Saved::windowed(0, 0, (0, 0, 0, 0))) else {
+            panic!("a borderless launch goes windowed first");
+        };
+        assert_eq!(saved.placement.rcNormalPosition.top, 20);
+        assert_eq!(state.mode(), WindowMode::Windowed);
+    }
+
+    /// A press asking for the mode the window is already in is ignored, and
+    /// leaves the saved windowed state alone (so it cannot be overwritten).
+    #[test]
+    fn a_toggle_to_the_current_mode_is_ignored() {
+        let mut windowed = ToggleState::default();
+        assert!(windowed
+            .request(WindowMode::Windowed, Saved::windowed(0, 0, (0, 0, 1, 1)))
+            .is_none());
+        assert_eq!(windowed.mode(), WindowMode::Windowed);
+        assert!(windowed.saved.is_none(), "the ignored press saved nothing");
+
+        let mut borderless = ToggleState {
+            saved: Some(Saved::windowed(wm::WS_OVERLAPPEDWINDOW, 0, (5, 6, 7, 8))),
+        };
+        assert!(borderless
+            .request(WindowMode::Borderless, Saved::windowed(0, 0, (0, 0, 1, 1)))
+            .is_none());
+        assert_eq!(borderless.mode(), WindowMode::Borderless);
+        let saved = borderless.saved.as_ref().expect("still the launch's state");
+        assert_eq!(saved.placement.rcNormalPosition.left, 5);
     }
 }

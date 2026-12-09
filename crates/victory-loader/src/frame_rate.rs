@@ -1,5 +1,5 @@
 //! The title's frame rate (`VICTORY_FRAME_INTERVAL_MS`, off without it): the
-//! rate the title asks for is a setting of its own, and two
+//! rate Grand Theft Auto VI asks for is a setting of its own, and two
 //! places in its code are changed at load to read another.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
@@ -48,7 +48,7 @@ pub fn asked_interval_ms() -> Option<f64> {
     let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
     let ms = parse_interval_ms(&spec);
     if ms.is_none() {
-        eprintln!("KLBF Lab: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
+        eprintln!("VIctory: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
     }
     ms
 }
@@ -68,6 +68,34 @@ pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
         Some(rate) => rate.parse::<u32>().ok().filter(|r| *r <= 1000),
         None if interval_ms <= 0.0 => Some(0),
         None => Some(((1000.0 / interval_ms).round() as u32).clamp(1, 1000)),
+    }
+}
+
+/// The rate to patch the title's reads to at load, or `None` to leave them
+/// alone.
+///
+/// Patching is what lets a frame-rate cap changed in the F1 menu reach the
+/// title at once (`set_rate`, gamingwithhomie/larp#3576's fix for #3556): the
+/// title's own limiter and step read the rate these sites give them, and
+/// `set_rate` rewrites those operands while it runs. With
+/// `VICTORY_FRAME_INTERVAL_MS` at launch the rate is the one asked for, as
+/// before. Without it, but with our overlay on (its menu's Framerate cap), the
+/// title is given the rate its own setting has on this host (30, the console
+/// default) so that a cap picked in the menu has sites to rewrite: previously
+/// such a run patched nothing and the menu's cap only re-paced our clock, not
+/// the title. `VICTORY_TITLE_FPS=<rate>` gives the rate outright; `off` (and an
+/// overlay-less run with no interval asked for) leaves the title alone.
+pub fn initial_rate(asked_ms: Option<f64>, title_fps: Option<&str>, overlay_controls: bool) -> Option<u32> {
+    match asked_ms {
+        Some(ms) => title_rate(ms, title_fps),
+        None if overlay_controls => match title_fps.map(str::trim) {
+            Some("off") => None,
+            Some(rate) => rate.parse::<u32>().ok().filter(|r| *r <= 1000),
+            // The title's own rate on this host: its graphics setting is 30
+            // (Series X). The menu's "Game Default" says 30 too.
+            None => Some(30),
+        },
+        None => None,
     }
 }
 
@@ -224,9 +252,95 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
         .collect()
 }
 
+/// The timers' shortest step in seconds, `1 / rate` (data, a float).
+pub const MIN_STEP: usize = 0x6849844;
+
+/// Gives the title another rate while it runs (the overlay's menu): the
+/// reads [`apply`] patched, and what the title made of them before, its frame
+/// time and its timers' shortest step. Whether all were there to change.
+///
+/// # Safety
+/// The image at `base` is mapped, `size` bytes of it.
+#[cfg(windows)]
+pub unsafe fn set_rate(base: usize, size: usize, rate: u32, sites: &[Site]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let patched = |site: &Site| {
+        if site.at.checked_add(8).is_none_or(|end| end > size) {
+            return false;
+        }
+        let code = replacement(site.kind, 0);
+        // SAFETY: inside the mapped image (checked).
+        let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, code.len()) };
+        there[0] == code[0] && there[5..] == code[5..]
+    };
+    if !sites.iter().all(patched) || FRAME_US + 4 > size || MIN_STEP + 4 > size {
+        return false;
+    }
+    for site in sites {
+        let code = replacement(site.kind, rate);
+        let value = u32::from_le_bytes([code[1], code[2], code[3], code[4]]);
+        let at = (base + site.at + 1) as *mut u32;
+        let mut old = 0;
+        // SAFETY: the operand of an instruction of the image, within a cache
+        // line, so written at once for whoever runs it.
+        unsafe {
+            if VirtualProtect(at.cast(), 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            at.write_unaligned(value);
+            VirtualProtect(at.cast(), 4, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at.cast(), 4);
+        }
+    }
+    // SAFETY: the title's data, inside the mapped image (checked); numbers
+    // its threads read whole.
+    unsafe {
+        let frame_us = (base + FRAME_US) as *mut u32;
+        // (Nothing there yet: the title makes it of the reads above.)
+        if frame_us.read_volatile() != 0 {
+            frame_us.write_volatile(title_frame_us(rate));
+            let step = 1.0 / (if rate == 0 { 1000 } else { rate }) as f32;
+            ((base + MIN_STEP) as *mut f32).write_volatile(step);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rate_changed_while_running() {
+        // An image of the parts that count: the sites and the two numbers.
+        let size = FRAME_US + 4;
+        let mut image = vec![0u32; size / 4 + 1];
+        let base = image.as_mut_ptr() as usize;
+        // SAFETY: the vector's bytes.
+        unsafe {
+            for site in &SITES {
+                std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), (base + site.at) as *mut u8, site.bytes.len());
+                // (The operand within a cache line.)
+                assert_eq!((site.at + 1) / 64, (site.at + 4) / 64);
+            }
+            assert!(!set_rate(base, size, 60, &SITES), "not patched at load: left alone");
+            let done = apply(base, size, 30, &SITES);
+            assert!(done.iter().all(|d| *d == Patched::Done));
+            ((base + FRAME_US) as *mut u32).write(33333);
+            assert!(set_rate(base, size, 60, &SITES));
+            assert_eq!(((base + FRAME_US) as *const u32).read(), 16666);
+            assert_eq!(((base + MIN_STEP) as *const f32).read(), 1.0 / 60.0);
+            for site in &SITES {
+                let code = replacement(site.kind, 60);
+                assert_eq!(std::slice::from_raw_parts((base + site.at) as *const u8, code.len()), &code[..]);
+            }
+            assert!(set_rate(base, size, 0, &SITES));
+            assert_eq!(((base + MIN_STEP) as *const f32).read(), 0.001);
+        }
+    }
 
     #[test]
     fn intervals_and_rates() {
@@ -243,6 +357,24 @@ mod tests {
         assert_eq!(title_rate(16.667, Some("off")), None);
         assert_eq!(title_rate(0.0, Some("90")), Some(90));
         assert_eq!(title_rate(0.0, Some("lots")), None);
+    }
+
+    #[test]
+    fn the_title_is_patched_so_a_cap_picked_in_the_menu_applies_at_once() {
+        // With an interval at launch: the rate it asks for, as before.
+        assert_eq!(initial_rate(Some(16.667), None, true), Some(60));
+        assert_eq!(initial_rate(Some(16.667), None, false), Some(60));
+        // Without one, with our overlay on: the title's own 30, so the menu's
+        // cap has the sites `set_rate` rewrites.
+        assert_eq!(initial_rate(None, None, true), Some(30));
+        // Without either: nothing patched, as before.
+        assert_eq!(initial_rate(None, None, false), None);
+        // VICTORY_TITLE_FPS wins; `off` leaves the title alone.
+        assert_eq!(initial_rate(None, Some("90"), true), Some(90));
+        assert_eq!(initial_rate(None, Some("off"), true), None);
+        assert_eq!(initial_rate(Some(16.667), Some("off"), true), None);
+        assert_eq!(initial_rate(None, Some("off"), false), None);
+        assert_eq!(initial_rate(None, Some("lots"), true), None);
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,

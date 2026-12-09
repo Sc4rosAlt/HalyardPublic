@@ -26,6 +26,8 @@ pub(super) struct Spans {
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
     next: usize,
+    /// The title queue's kind of the submission each pair of stamps is of.
+    kinds: Vec<u8>,
     sums: Sums,
 }
 
@@ -42,15 +44,19 @@ struct Sums {
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
     last: u64,
+    /// Ticks worked on submissions of the title's drawing queue, of parts of
+    /// several queues joined, of its compute queue and of its copy queue (by
+    /// the queue's list type: 0, 1 for joined, 2, 3).
+    by_kind: [u64; 4],
 }
 
 impl Sums {
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's.
-    fn add(&mut self, start: u64, end: u64) {
+    fn add(&mut self, start: u64, end: u64) -> u64 {
         if start == 0 || end < start {
-            return;
+            return 0;
         }
         let start = start.max(self.last);
         let took = end.saturating_sub(start);
@@ -61,19 +67,34 @@ impl Sums {
         self.busy += took;
         self.longest = self.longest.max(took);
         self.last = end.max(self.last);
+        took
     }
 }
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // (Fox port C) `VICTORY_CARD_METER=1`, our card meter's switch, asks for them
-    // too: they feed the frame log's card column ("all other lists").
-    *ON.get_or_init(|| {
-        ["VICTORY_CARD_SPANS", "VICTORY_CARD_METER"].iter().any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
 }
 
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
+
+thread_local! {
+    /// The kind of the title queue whose submission this thread makes now
+    /// (`crate::queue::behind`): 0 drawing, 1 parts of several joined, 2
+    /// compute, 3 copy.
+    static TITLE_KIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The submission this thread makes next is of a title queue of `kind`
+/// ([`TITLE_KIND`]).
+pub(crate) fn title_queue_kind(kind: u32) {
+    TITLE_KIND.set(kind);
+}
+
+/// What [`title_queue_kind`] was told last.
+pub(super) fn title_kind() -> u32 {
+    TITLE_KIND.get()
+}
 
 impl Host {
     /// The lists that go in front of and behind a submission about to be
@@ -102,16 +123,9 @@ impl Host {
             at.add(1).write_volatile(0);
             read
         };
-        let before = spans.sums.busy;
-        spans.sums.add(start, end);
-        // (Fox port C) The card's time on this submission, for the frame log
-        // (`crate::framelog`'s "all other lists": every list of the submission,
-        // ours inside it included; as read a ring of submissions later).
-        let took = spans.sums.busy - before;
-        if took > 0 {
-            crate::framelog::add(crate::framelog::T::CardListsUs, (took as f64 / spans.ticks_per_ms * 1000.0) as u64);
-            crate::framelog::add(crate::framelog::T::CardLists, 1);
-        }
+        let took = spans.sums.add(start, end);
+        spans.sums.by_kind[usize::from(spans.kinds[i]).min(3)] += took;
+        spans.kinds[i] = TITLE_KIND.get().min(3) as u8;
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -152,6 +166,7 @@ impl Host {
                 lists,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
+                kinds: vec![0; SPANS],
                 sums: Sums::default(),
             })
         }
@@ -215,9 +230,14 @@ pub(super) fn line(frames: f64) {
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms (of the title's drawing queue {:.1}, \
+         its compute queue {:.1}, its copy queue {:.1}, parts of several joined {:.1}), idle between them {:.1} ms, the longest {:.1} ms",
         s.count as f64 / frames,
         ms(s.busy),
+        ms(s.by_kind[0]),
+        ms(s.by_kind[2]),
+        ms(s.by_kind[3]),
+        ms(s.by_kind[1]),
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms
     );

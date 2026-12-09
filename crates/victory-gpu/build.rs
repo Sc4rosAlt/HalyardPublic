@@ -10,24 +10,12 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             files(&path, out);
         } else {
-            out.push(path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
         }
     }
-}
-
-/// "https://user:token@github.com/owner/repo.git" or "git@github.com:owner/repo.git" -> "owner/repo".
-fn owner_repo(url: &str) -> Option<String> {
-    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
-    // Drop "user:token@" (or "git@") before the host.
-    let rest = match rest.split_once('@') {
-        Some((who, after)) if !who.contains('/') => after,
-        _ => rest,
-    };
-    let path = rest.replace(':', "/");
-    let mut parts = path.trim_end_matches('/').trim_end_matches(".git").rsplit('/');
-    let repo = parts.next().filter(|s| !s.is_empty())?;
-    let owner = parts.next().filter(|s| !s.is_empty())?;
-    Some(format!("{owner}/{repo}"))
 }
 
 fn main() {
@@ -37,6 +25,7 @@ fn main() {
     // The translator, what it is built from, and the form entries are kept in.
     let mut all = vec![
         crates.join("victory-shader/Cargo.toml"),
+        crates.join("victory-dxil/Cargo.toml"),
         here.join("src/shader_cache.rs"),
         root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
@@ -44,6 +33,9 @@ fn main() {
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
+    let dxil_source = crates.join("victory-dxil/src");
+    println!("cargo:rerun-if-changed={}", dxil_source.display());
+    files(&dxil_source, &mut all);
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {
@@ -57,28 +49,61 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
-    // KLBF Lab Bench card (PastiiJay/klbf-lab): owner/repo from the origin (credentials never
-    // kept), else a name declared with KLBF_PROJECT_NAME. Without git (a `git archive` build),
-    // KLBF_GIT_SHA / KLBF_GIT_REMOTE give the commit and the origin.
-    let git = |args: &[&str]| {
-        std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    let sha = git(&["rev-parse", "--short", "HEAD"]).or_else(|| env("KLBF_GIT_SHA"));
-    if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
-        println!("cargo:rerun-if-changed={log}");
+
+    // The build the F3 panel names (`VICTORY_VERSION`, `VICTORY_BUILD`,
+    // `src/host/panel.rs`): the version of the product this library is part
+    // of (`apps/victory`'s, not this crate's workspace version) and the
+    // commits since its last tag with the commit (`68-g985d218a`), else the
+    // manifest version and no build.
+    let manifest = root.join("apps/victory/Cargo.toml");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let version = manifest_version(&manifest).unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    let build = build_stamp(&root);
+    println!("cargo:rustc-env=VICTORY_VERSION={version}");
+    println!("cargo:rustc-env=VICTORY_BUILD={build}");
+}
+
+/// The `version = "…"` of a package manifest's `[package]`, if it has one.
+fn manifest_version(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("version")?.trim_start().strip_prefix('=')?;
+        let value = value.trim().trim_matches('"');
+        (!value.is_empty() && !value.chars().any(char::is_whitespace)).then(|| value.to_owned())
+    })
+}
+
+/// `git` in `root`, its standard output when it ran and said something.
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).current_dir(root).output().ok()?;
+    if !out.status.success() {
+        return None;
     }
-    let remote = git(&["remote", "get-url", "origin"]).or_else(|| env("KLBF_GIT_REMOTE"));
-    let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || "-_./ ()".contains(*c)).take(80).collect::<String>();
-    let (project, source) = match (remote.as_deref().and_then(owner_repo), env("KLBF_PROJECT_NAME")) {
-        (Some(p), _) => (clean(&p), "git"),
-        (None, Some(d)) => (clean(&d), "declared"),
-        _ => ("unknown (local build)".to_string(), "none"),
-    };
-    println!("cargo:rustc-env=KLBF_PROJECT={project}");
-    println!("cargo:rustc-env=KLBF_PROJECT_SOURCE={source}");
-    println!("cargo:rustc-env=KLBF_SHA={}", sha.as_deref().map(clean).unwrap_or_else(|| "unknown".into()));
-    for name in ["KLBF_GIT_SHA", "KLBF_GIT_REMOTE", "KLBF_PROJECT_NAME"] {
-        println!("cargo:rerun-if-env-changed={name}");
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The commits since the last `v*` tag and the commit (`68-g985d218a`), from
+/// `git describe` (`v0.6.0-68-g985d218a`); empty at the tag itself, and
+/// without git.
+fn build_stamp(root: &Path) -> String {
+    // Only emit rerun-if-changed for paths that actually exist (missing paths
+    // make Cargo re-run build.rs on every build), and skip `logs/HEAD` so
+    // local commits don't force full `victory-gpu` rebuilds unnecessarily.
+    for path in ["HEAD", "packed-refs", "refs/tags"] {
+        if let Some(path) = git(root, &["rev-parse", "--path-format=absolute", "--git-path", path])
+            && Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
+    let Some(described) = git(root, &["describe", "--tags", "--long", "--match", "v*", "HEAD"]) else {
+        return String::new();
+    };
+    let mut parts = described.rsplitn(3, '-');
+    let (hash, since) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    if since == "0" || !hash.starts_with('g') {
+        return String::new();
+    }
+    format!("{since}-{hash}")
 }

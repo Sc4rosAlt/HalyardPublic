@@ -4,6 +4,10 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(windows)]
+#[path = "fsr_4k.rs"]
+mod fsr_4k;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -35,6 +39,126 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// The largest output size of a Series S run, the console's own (it draws
+/// 1280x720 and upscales to this). The title's Series S memory pools hold
+/// no larger pictures: runs at 3840x2160, 2560x1440 and 2560x1080 died
+/// while starting; 1920x1080, 1664x936, 1600x900 and 1280x720 run.
+#[cfg(any(windows, test))]
+const SERIES_S_OUTPUT: (u32, u32) = (1920, 1080);
+
+/// Why a Series S run cannot have the output size `asked`
+/// (`VICTORY_OUTPUT`); `None` if it can.
+#[cfg(any(windows, test))]
+fn series_s_output_refused(asked: Option<(u32, u32)>) -> Option<String> {
+    let (w, h) = asked?;
+    (w > SERIES_S_OUTPUT.0 || h > SERIES_S_OUTPUT.1).then(|| {
+        format!(
+            "VICTORY_OUTPUT={w}x{h} is too large for Series S mode: the title's Series S memory pools hold pictures of \
+             {}x{} at most, and it dies while starting with more. Leave VICTORY_OUTPUT out ({}x{} is used), \
+             or set a smaller size such as 1280x720; a larger output needs Series X mode.",
+            SERIES_S_OUTPUT.0, SERIES_S_OUTPUT.1, SERIES_S_OUTPUT.0, SERIES_S_OUTPUT.1
+        )
+    })
+}
+
+/// The output size a Series S run asks for in place of `asked`
+/// (`VICTORY_OUTPUT`), if another: [`SERIES_S_OUTPUT`] where none is asked
+/// for with the PC upscaler (`pc_upscaler`), so the settings another console
+/// mode saved (3840x2160 by Series X) do not decide it, and where the
+/// monitor's own size was asked for (`native`) and is larger. `Err`: why
+/// the run cannot start ([`series_s_output_refused`]). However a run is
+/// started (`play.ps1`, the launcher, which names the size itself), it has
+/// the one size from here on: the display mode said to the title and the
+/// size [`victory_loader::resolution::apply_asked`] writes.
+#[cfg(any(windows, test))]
+fn series_s_output(asked: Option<(u32, u32)>, native: bool, pc_upscaler: bool) -> Result<Option<(u32, u32)>, String> {
+    match series_s_output_refused(asked) {
+        Some(_) if native => Ok(Some(SERIES_S_OUTPUT)),
+        Some(why) => Err(why),
+        None => Ok((asked.is_none() && pc_upscaler).then_some(SERIES_S_OUTPUT)),
+    }
+}
+
+/// Patches `prepared` for the PC FSR upscaler at 4K with `preset` and loads
+/// AMD's DLL (and frame generation's, if asked for); the image cache folder
+/// of the patched image. `from_menu`: the profile is the menu's choice, so
+/// Applies the profile to `prepared` and selects either NVIDIA
+/// DLSS (when `VICTORY_DLSS=1`) or the PC FidelityFX FSR upscaler. The
+/// image's changes are the same in both console modes (the renderer and the
+/// profile's scale no longer follow the console); on Series S an output
+/// size is always asked for by then ([`series_s_output`]).
+#[cfg(windows)]
+fn use_fsr(
+    prepared: &mut victory_loader::PreparedImage,
+    preset: fsr_4k::FsrPreset,
+    console: Console,
+    cfg: &victory_core::Config,
+    from_menu: bool,
+) -> Result<std::path::PathBuf> {
+    fsr_4k::prepare_fsr_4k(prepared, preset)?;
+    let asked = victory_loader::resolution::asked_output();
+    let display_mode = asked
+        .map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "3840x2160".to_owned());
+    let output = asked.unwrap_or((3840, 2160));
+    tracing::info!(
+        console = match console {
+            Console::SeriesX => "Series X",
+            Console::SeriesS => "Series S",
+        },
+        preset = preset.name(),
+        expected_render = ?preset.render_size_for([output.0, output.1]),
+        output = ?[output.0, output.1],
+        "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S)"
+    );
+    if victory_hle::modules::fidelityfx::dlss_requested() {
+        match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
+            Ok(()) => {
+                // SAFETY: Windows supports setting the environment across threads.
+                // No title code has run or queried DXGI yet.
+                unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
+                return cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()));
+            }
+            Err(e) => {
+                if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
+                    tracing::warn!(
+                        error = %e,
+                        fallback = %dir.display(),
+                        "NVIDIA DLSS could not initialize; falling back to PC AMD FSR 3.1"
+                    );
+                } else {
+                    return Err(anyhow::Error::msg(e).context("initializing NVIDIA DLSS"));
+                }
+            }
+        }
+    }
+    let dir = cfg.fidelityfx_dir.as_deref().context(
+        "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+    )?;
+    if from_menu
+        && std::env::var_os("VICTORY_FSR_VERSION").is_none()
+        && let Some(version) = victory_hle::modules::fidelityfx::saved_setting("fsr_version")
+    {
+        // SAFETY: Windows supports setting the environment across threads.
+        // No title code has run yet.
+        unsafe { std::env::set_var("VICTORY_FSR_VERSION", version.trim()) };
+    }
+    // Select the provider before the first lookup builds the import registry.
+    victory_hle::modules::fidelityfx::use_host_dir(dir)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+    if from_menu {
+        tracing::info!(
+            profile = preset.name(),
+            "FSR profile from the menu's choice for this start (no VICTORY_FSR_4K)"
+        );
+    }
+    // SAFETY: Windows supports setting the environment across threads.
+    // No title code has run or queried DXGI yet.
+    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
+    cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -49,17 +173,53 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
-        // (KLBF Lab) AMD FSR tried on this PC first; the built-in upscaler if it cannot start.
-        #[cfg(windows)]
-        victory_hle::modules::fidelityfx::check_at_start();
-        #[cfg(windows)]
-        victory_hle::modules::lifecycle::set_app_id();
+        // Before anything else lands below 4 GiB: room for the title's
+        // 32-bit graphics heap (`VICTORY_LOW_WINDOW_MB`).
+        victory_hle::modules::xmem::reserve_low_window();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // Mods, if this session opted in (`VICTORY_MODS=1`), before the title is
+    // mapped and before any title code runs: what a mod hooks is in place for
+    // the whole run. After `reserve_low_window`, since a mod's `DllMain` may
+    // otherwise allocate where the title's 32-bit graphics heap goes.
+    if execute {
+        crate::mods::load_mods(exe);
+    }
     let cfg = victory_core::Config::load()?;
+    victory_hle::modules::fidelityfx::configure_streamline_dir(cfg.streamline_dir.as_deref());
+    let mut fsr = fsr_4k::FsrPreset::requested()?;
+    // Without VICTORY_FSR_4K at launch: what the overlay's menu chose for the
+    // next start, if anything (Game settings, "PC FSR upscaler"). If
+    // VICTORY_DLSS=1 was passed directly without a profile, default to Quality.
+    let from_menu = fsr.is_none() && std::env::var_os("VICTORY_FSR_4K").is_none() && {
+        fsr = fsr_4k::FsrPreset::saved();
+        fsr.is_some()
+    };
+    if fsr.is_none() && victory_hle::modules::fidelityfx::dlss_requested() {
+        fsr = Some(fsr_4k::FsrPreset::Quality);
+    }
+    // Series S mode: the output size it runs at, or why it cannot start
+    // (said, not started).
+    if matches!(console, Console::SeriesS) {
+        let native = std::env::var("VICTORY_OUTPUT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "native" | "auto"));
+        match series_s_output(victory_loader::resolution::asked_output(), native, fsr.is_some()) {
+            Ok(Some((w, h))) => {
+                tracing::info!(output = ?(w, h), native, "Series S mode: the output size asked for is the console's own");
+                // SAFETY: no title code has run yet and nothing else reads
+                // the environment at this point of the start.
+                unsafe { std::env::set_var("VICTORY_OUTPUT", format!("{w}x{h}")) };
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::error!("{why}");
+                anyhow::bail!(why);
+            }
+        }
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -68,7 +228,35 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
+    if std::env::var_os("VICTORY_DISPLAY_MODE").is_none()
+        && let Some((w, h)) = victory_loader::resolution::asked_output()
+    {
+        // SAFETY: no title code has run or queried DXGI yet.
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{w}x{h}")) };
+    }
+    let mut fsr_cache = None;
+    if let Some(preset) = fsr {
+        match use_fsr(&mut prepared, preset, console, &cfg, from_menu) {
+            Ok(cache) => fsr_cache = Some(cache),
+            // The menu's choice for this start cannot be had (another console
+            // mode, no DLL folder): the game's own upscaling, from an
+            // unpatched image.
+            Err(e) if from_menu => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    profile = preset.name(),
+                    "the FSR profile the menu chose for this start is not used"
+                );
+                fsr = None;
+                prepared = victory_loader::prepare(&original)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if fsr.is_none() {
+        victory_hle::modules::fidelityfx::without_upscaler();
+    }
+    let image = victory_loader::load(&prepared, fsr_cache.as_deref().unwrap_or(&images))?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -89,30 +277,47 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    // Halyard local change: the title's files may live apart from its executable (the executable is kept outside a
-    // read-only game folder that must never be written). VICTORY_TITLE_DIR names that folder; unset, it is the
-    // executable's own folder as upstream.
-    let title_dir_env = std::env::var_os("VICTORY_TITLE_DIR").map(std::path::PathBuf::from);
-    let title_dir: &Path = match &title_dir_env {
-        Some(dir) => dir.as_path(),
-        None => exe.parent().unwrap_or(Path::new(".")),
-    };
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    let title_data_dir = cfg.data_subdir(&format!("{:08X}", title.id))?;
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
+    let save_profile = victory_hle::profiles::display_name(&raw_profile);
+    let saves_dir = victory_hle::profiles::saves_dir_for(&title_data_dir, &raw_profile);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
         storage.display(),
         title.storage_bytes >> 20
     );
+    println!(
+        "save profile   {} ({})",
+        save_profile,
+        saves_dir.display()
+    );
+    // Last run's saves kept before this one touches them: a launch is the
+    // only moment the layer knows a session is about to start.
+    if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
+        match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
+            Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+        }
+    }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
-    victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
+    victory_hle::runtime::set_title(victory_hle::runtime::Title {
+        storage,
+        saves_dir,
+        save_profile: save_profile.clone(),
+        ..title
+    });
+    victory_hle::modules::xuser::configure_active(&title_data_dir, &save_profile);
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
@@ -133,7 +338,7 @@ pub fn run(
     let absent = absent_title_dlls(&imported, &mapped, &wanted);
     if !absent.is_empty() {
         let message = format!(
-            "{} not in {}, and neither the host nor KLBF Lab provides {}: the package is \
+            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
              incomplete; copy every file of the package next to the executable",
             absent.join(", "),
             title_dir.display(),
@@ -141,7 +346,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (the title 1.0.2.1 at +0x2237178 during
+        // call into one (e.g. build 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -158,6 +363,8 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_dlls = victory_hle::bink::SkipMovies { inner: &with_dlls };
+    let with_dlls = victory_hle::bvh_probe::BuilderProbe { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -176,78 +383,447 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
-        let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-        // The title's output size and render scale on Series X (KLBF_X_OUTPUT, KLBF_X_RENDER_SCALE;
-        // off without them), from avatarmanz/VIctory-7900XTX.
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
-        // (KLBF Lab, Low performance) The title's world detail distance, small object culling, vehicle
-        // detail and shadow map sizes (KLBF_LOD_SCALE, KLBF_SMALL_CULL, KLBF_VEHICLE_LOD_BIAS,
-        // KLBF_SHADOW_MAX; off without them).
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        #[cfg(windows)]
-        unsafe { victory_loader::quality::apply_asked(image.base(), size) };
-        // The title's own hang watchdog off (KLBF_TITLE_WATCHDOG=1 keeps it): a 30 s stall of its main
-        // loop on a cold shader cache made it crash the run on purpose (#69, #116).
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        #[cfg(windows)]
-        unsafe { victory_loader::watchdog::apply_asked(image.base(), size) };
-    }
-    // Descriptor heap hooks (KLBF_HEAP_HOOKS=1, also VICTORY_HEAP_HOOKS; from trustno1-coder/VIctory-NVIDIA
-    // 28403581, derkoch1337): every store of the title's into its view heap goes through our view of its
-    // pages and notes its slots, so a round of the heaps' records reads those slots and no others
-    // (`victory-gpu`'s `heap_hooks`). All of them or none: a site whose bytes differ leaves the title as
-    // it is, and says which.
-    #[cfg(windows)]
-    if execute && victory_hle::heap_hooks::on() {
-        use victory_loader::heap_sites::{apply, sites};
-        let size = image.info().size_of_image as usize;
-        let sites = sites();
-        // SAFETY: the image stays mapped, nothing of it has run yet, and the
-        // cells and the call are statics of `victory-gpu`.
-        match unsafe { apply(image.base(), size, victory_hle::heap_hooks::cells_address(), victory_hle::heap_hooks::resolve_address(), &sites) } {
-            Ok((hooked, mirror)) => {
-                println!("heap hooks: {} places of the title's stores into its view heap hooked", hooked.len());
-                victory_hle::heap_hooks::hooked(image.base(), size, hooked.iter().map(|h| (h.span, h.stub, h.len)).collect(), mirror);
-                // The trace of the writers no hook took, beside the crash log.
-                victory_hle::heap_hooks::trace_to(crashes_log(std::env::var_os("KLBF_LOG_DIR"), &temp).with_file_name("heap-writers.tsv"));
+        use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        // The player's keyboard and mouse bindings (`bindings.txt`), read once
+        // before the title runs: the emulated gamepad and the key-cap prompts
+        // both show and use these.
+        victory_core::bindings::install(victory_core::bindings::load());
+        // The prompt style the menu pinned last (the F1 menu's Button prompts
+        // picker, gamingwithhomie/larp#3548). `VICTORY_PROMPTS` still decides
+        // which movie is built; only the Auto movie packs all three styles the
+        // picker can pin.
+        victory_core::pad::init_prompt_style(
+            std::env::var("VICTORY_PROMPT_STYLE")
+                .ok()
+                .and_then(|style| victory_core::pad::PromptStyle::parse(&style))
+                .or_else(|| {
+                    victory_gpu::overlay::saved_setting("prompt_style")
+                        .and_then(|style| victory_core::pad::PromptStyle::parse(&style))
+                })
+                .unwrap_or_default(),
+        );
+        let style = match std::env::var("VICTORY_PROMPTS") {
+            Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
+            Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
+            Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
+            _ => None,
+        };
+        // Seed the initial active input device before the title starts; live
+        // input activity in `gameinput` updates this dynamically mid-game.
+        if victory_core::bindings::enabled() && style == Some(Style::Auto) {
+            victory_core::pad::set_active_device(victory_core::pad::ActiveDevice::KeyboardMouse);
+        }
+        // The hook reads addresses that are fixed in this title build only.
+        const SUPPORTED: &str =
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        if let Some(style) = style {
+            if matches!(style, Style::KeyCaps | Style::Auto) && victory_core::bindings::enabled() {
+                // The keys the player bound each control to, so the prompts
+                // show the keyboard, mouse and pad they actually use.
+                crate::prompts::use_bound_keys(victory_core::bindings::snapshot().prompt_keys());
             }
-            Err(why) => {
-                println!("heap hooks: off for this executable: {why}");
-                victory_hle::heap_hooks::refused(&why);
+            if hash.as_str() == SUPPORTED {
+                let offsets = HookOffsets {
+                    movie_address_builder: PointerOffset(0x62f_3388),
+                    string_assign: CodeOffset(0xeb_ba60),
+                    create_character_instance: PointerOffset(0x663_4c40),
+                    sprite_dtor: PointerOffset(0x663_7080),
+                    sprite_advance_frame: PointerOffset(0x663_72c8),
+                    sprite_execute_frame0: PointerOffset(0x663_7410),
+                    sprite_def_vtable: PointerOffset(0x663_74b0),
+                    movie_data_def_vtable: PointerOffset(0x663_65e0),
+                    load_task_data_vtable: PointerOffset(0x663_6690),
+                    sprite_goto_frame: CodeOffset(0xb5_7320),
+                    sprite_set_play_state: CodeOffset(0xb5_7270),
+                };
+                // SAFETY: the title image matches these offsets and has not run.
+                match unsafe { crate::prompts::hook::install(&image, offsets, style) } {
+                    Ok(()) => tracing::info!(?style, "button prompts enabled"),
+                    Err(error) => tracing::warn!(%error, ?style, "could not enable button prompts"),
+                }
+            } else {
+                tracing::warn!(
+                    build = %hash,
+                    ?style,
+                    "button prompts are unavailable for this title build"
+                );
             }
         }
+        // Starting screen ("WELCOME TO / ReVIctory") centered logo watcher.
+        // SAFETY: the title image is mapped and stays mapped for the run.
+        unsafe { crate::boot_screen::start(image.base(), &hash) };
+        // In-world 3D phone YouTube app (VICTORY_PHONE_YOUTUBE, default on).
+        // SAFETY: the title image is mapped and has not started executing yet.
+        unsafe { crate::phone_yt::install_if_enabled(image.base(), &hash) };
     }
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe {
+            victory_loader::write_sites::apply_asked(&image_name, image.base(), size);
+            victory_loader::watchdog::apply_asked(image.base(), size, &hash);
+            // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
+            victory_loader::memory_budget::apply_asked(image.base(), size);
+            // Expand RtBvhHeap + backing Heap 2 WC slab when HWRT is requested
+            // (`VICTORY_HWRT_BVH_HEAP_MB`, opt-in; auto-1000 MiB when
+            // `VICTORY_HWRT_NO_COMPACT=1`).
+            if victory_gpu::hwrt::requested() {
+                victory_loader::rt_bvh_heap::apply_asked(image.base(), size);
+            }
+            // The title's 16-bit range allocator: hold its lock across the
+            // slot check and refuse the -1 sentinel (`VICTORY_RANGE_ALLOCATOR_FIX`).
+            victory_loader::range_allocator::apply_asked(image.base(), size, &hash);
+        }
+    }
+    // The retail build's per-object tint lookup never stops at an empty hash
+    // group slot, so an object left in a view's draw list after its table
+    // entry was removed spins a render worker forever: the freeze when the
+    // house repairs task completes. Its step to the next group goes through
+    // int3 padding that returns when the group has an empty slot (ported from
+    // gamingwithhomie/larp #553, GPL-3.0-or-later); the retail build only,
+    // and `VICTORY_TINT_LOOP_FIX=0` leaves the title alone.
     #[cfg(windows)]
-    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size, hash.as_str()) };
+    }
+    // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
+    // VICTORY_RECOMP_RING / VICTORY_RECOMP_READBACK): replaces hot
+    // descriptor-table fillers, constant-ring allocators, and Heap 0/2
+    // resource alloc/free whole in compiled Rust.
+    #[cfg(windows)]
+    let recomp_applied = if execute {
+        let size = image.info().size_of_image as usize;
+        let marks = if victory_hle::port_descriptors::on() {
+            victory_hle::port_descriptors::marks_address()
+        } else {
+            0
+        };
+        let cbv_min_align = victory_loader::constant_ring::asked_entry_min_align();
+        let mem_cbs = victory_recomp::mem::Callbacks {
+            on_alloc: victory_hle::recomp_mem::on_alloc as *const () as usize,
+            on_free: victory_hle::recomp_mem::on_free as *const () as usize,
+        };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and
+        // `marks` / `mem_cbs` point to `'static` items.
+        let applied = unsafe {
+            victory_recomp::apply_asked(image.base(), size, marks, cbv_min_align, mem_cbs)
+        };
+        victory_hle::recomp_mem::set_mode(applied.readback_mode);
+        if applied.tables_active || applied.ring_replaced > 0 || applied.mem_active {
+            victory_hle::recomp_mem::register_periodic_log(victory_recomp::log_periodic);
+        }
+        victory_gpu::hwrt::set_title_image(image.base(), size);
+        if victory_gpu::hwrt::requested() {
+            // Deterministic O(1) BLAS eviction from `RtBvhHeapFree` (`+0x0bfafb0`)
+            // whenever hardware RT is active or armed (`VICTORY_HW_RT=1|standby`).
+            // SAFETY: image stays mapped and no title thread has started yet.
+            unsafe {
+                victory_recomp::rt_bvh::install(
+                    image.base(),
+                    size,
+                    victory_gpu::hwrt::on_blas_freed as *const () as usize,
+                );
+            }
+        }
+        applied
+    } else {
+        victory_recomp::Applied::default()
+    };
+    // Event-driven UMA final ranges (VICTORY_FINALS=1 by default, =0 to
+    // disable): streamed pager chunks & WC-heap write-lock windows.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and no title thread has started yet.
+        unsafe { crate::uma_hooks::install(image.base(), size) };
+        // AMD Anti-Lag 2's game-tick hook (inert until the option is on).
+        // SAFETY: as above.
+        unsafe { crate::antilag_hook::install(image.base(), size) };
+    }
+    // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
+    // descriptor records tell the layer their slots. When surgical recomp
+    // replaced the table fillers whole, skip the six per-record trampolines
+    // and mark port #2 active directly.
+    #[cfg(windows)]
+    if execute && victory_hle::port_descriptors::on() {
+        let size = image.info().size_of_image as usize;
+        if recomp_applied.tables_active {
+            victory_hle::port_descriptors::hooked(image.base(), size, victory_loader::descriptor_sites::SITES.len());
+        } else {
+            use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+            // SAFETY: the image stays mapped, nothing of it has run yet, and the
+            // marks are a static.
+            let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+            let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+            println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+            tracing::info!(patched, of = SITES.len(), "renderer port 2: descriptor record stores of the title patched");
+            // All or nothing: a store left alone (another build) writes records
+            // no mark tells of, and only the slow check would find them. With
+            // fewer than all the port stays off (the patched stores mark nothing
+            // while no heap is adopted) and the heaps are read as without it.
+            let patched = if patched == SITES.len() {
+                patched
+            } else {
+                if patched > 0 {
+                    println!("renderer port 2: off, as not every store was patched (another build of the title?)");
+                    tracing::warn!(patched, of = SITES.len(), "renderer port 2: off, as not every store was patched");
+                }
+                0
+            };
+            victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        }
+    }
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+    // clock ticks at that interval (victory-gpu), and the title is given
+    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+    // overrides it; `off` leaves the title alone). Without an interval at
+    // launch, with the overlay's menu (its Framerate cap) on, the title's
+    // reads are still patched at its own 30 so a cap picked while playing
+    // reaches it at once (gamingwithhomie/larp#3576, #3556: frames in flight
+    // used to carry the old interval, so a change needed a second one).
+    #[cfg(windows)]
+    if execute {
+        use victory_loader::frame_rate::{Patched, SITES, apply, initial_rate, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
+        let ms = victory_loader::frame_rate::asked_interval_ms();
+        let overlay = victory_gpu::overlay::is_enabled();
+        match initial_rate(ms, asked.as_deref(), overlay) {
             Some(rate) => {
                 let size = image.info().size_of_image as usize;
                 // SAFETY: the image stays mapped and nothing of it has run yet.
                 let done = unsafe { apply(image.base(), size, rate, &SITES) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
+                match ms {
+                    Some(ms) => println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                        SITES.len(),
+                        title_interval_us(rate, false)
+                    ),
+                    None => println!(
+                        "frame rate: the overlay's Framerate cap; the title's rate {rate} ({patched} of {} reads of its setting patched; it follows the menu at once)",
+                        SITES.len()
+                    ),
+                }
+                // The menu's cap while playing: the title's reads and what it
+                // already made of them, rewritten at once.
+                if asked.is_none() {
+                    let base = image.base();
+                    victory_hle::modules::fidelityfx::on_frame_interval(move |ms| {
+                        let Some(rate) = title_rate(ms, None) else { return };
+                        // SAFETY: the image stays mapped for the run.
+                        let done = unsafe { victory_loader::frame_rate::set_rate(base, size, rate, &SITES) };
+                        tracing::info!(ms, rate, done, "the title's frame rate follows the menu's cap");
+                    });
+                }
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            None => {
+                if let Some(ms) = ms {
+                    println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is");
+                }
+            }
         }
+    }
+    // The title's per-frame constant ring (VICTORY_TITLE_CBV_ALIGN,
+    // VICTORY_TITLE_RING_PAGES; each off without it): constant buffers on
+    // 256 bytes, a bigger ring.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            if recomp_applied.ring_entries_owned {
+                victory_loader::constant_ring::apply_asked_without_entries(image.base(), size);
+            } else {
+                victory_loader::constant_ring::apply_asked(image.base(), size);
+            }
+        }
+    }
+    // The title's texture level pump retires what is done before it issues
+    // more (VICTORY_TITLE_PUMP_RETIRE; off without it), or calls code of ours
+    // first (VICTORY_TITLE_PUMP_POLL, VICTORY_TITLE_PUMP_WAIT_US,
+    // VICTORY_TITLE_POLL_MID; off without them).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let asked = victory_hle::title_pump_asked();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::stream_pump::apply_asked(image.base(), size, asked) };
+    }
+    // The title's submission thread puts its cache-flush list in the call of
+    // the lists around it (VICTORY_TITLE_SUBMIT_MERGE; off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+    }
+    // The title's streaming limits sized for the console
+    // (VICTORY_TITLE_STREAM_RING, VICTORY_TITLE_TEX_JOB_CAPS; each off
+    // without it): more batches in its ring, bigger texture job lists.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
+    }
+    // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY;
+    // off without it): enum members of its settings put in place when they are
+    // read or applied.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
+        // Opt-in native 8-pass Tier-1 VRS (VICTORY_VRS=1; off by default).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::vrs::apply_asked(image.base(), size) };
+    }
+    // The overlay's menu may change those levels the title's own way
+    // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update
+    // calls ours first, on its thread.
+    #[cfg(windows)]
+    victory_hle::modules::audio::start_mute_if_requested();
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn(*mut u8) = victory_hle::title_settings_update_hook;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hook is a function of ours of that signature.
+        unsafe { victory_loader::settings_hook::apply_asked(image.base(), size, hook as usize) };
+        // Live Vignette and Depth of Field toggles (VICTORY_VIGNETTE,
+        // VICTORY_DOF, and F1 Game Settings tab; on by default).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::install_postfx(image.base(), size) };
+        // Native in-game Graphics settings tab & English text fallback
+        // (VICTORY_GRAPHICS_MENU, on unless 0).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::graphics_menu::apply_asked(image.base(), size) };
+        // The pause menu's Exit Game ends the title as its window's close
+        // button does, not with the scripts' load-last-save (build 1.0.2.1;
+        // VICTORY_EXIT_GAME=0 leaves it to the title).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::install_exit_game(image.base(), size) };
+        // Force-disable RAGE/ROS telemetry submission, 2 MiB telemetrycache.dat
+        // creation/encryption, and Breakpad/Backtrace minidump HTTP uploads
+        // (VICTORY_DISABLE_TELEMETRY, on unless 0).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::telemetry::apply_asked(image.base(), size) };
+    }
+    // The Cheats tab needs a call-in on the threads with the game's task
+    // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
+    // function calls ours first.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn(i32, usize) = victory_hle::title_queue_hook;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hook is a function of ours of that signature that does not unwind.
+        unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
+        let cam_hook: extern "system" fn(*mut u8, usize, usize) = victory_hle::title_camera_hook;
+        // SAFETY: same as above; per-frame camera frame hook for live FOV & Free-Cam.
+        unsafe { victory_loader::camera_hook::apply_asked(image.base(), size, cam_hook as usize) };
+        victory_hle::sync_camera_hook_state();
+        // Native 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct|native|1, with
+        // VICTORY_KBM_GTA=1; off by default): the title's look function adds
+        // raw mouse motion to its camera deltas. Build hash and hook bytes are
+        // checked; a different build is left on the right stick.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
+        // The mouse on the world map (VICTORY_MAP_MOUSE=1; off by default):
+        // the map's cursor follows the Windows pointer, a click drops or picks
+        // a waypoint, drag pans, the wheel zooms around the cursor, and the
+        // other buttons press the pad's X, B, LB and RB. Build hash and hook
+        // bytes are checked; a different build keeps the title's map.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mapmouse::install_if_asked(image.base(), size, &hash) };
+        // Keyboard driving (VICTORY_KEYBOARD_DRIVING=1) and the free vehicle
+        // camera (VICTORY_VEHICLE_AUTO_CENTER=0); off by default. The seat is
+        // read from the title's entity state, and the auto-center call site's
+        // bytes and the build hash are checked before anything is written.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, &hash) };
+    }
+    // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
+    // not already patching the upscaler) render scale / upscaler picker
+    // (VICTORY_OUTPUT, VICTORY_ULTRAWIDE, VICTORY_RENDER_SCALE,
+    // VICTORY_FFX_SCALE, VICTORY_UPSCALER; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        // (Series S: the title fits its interface to the output itself.)
+        let own_interface = matches!(console, Console::SeriesS);
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_none(), own_interface) };
+    }
+    // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
+    // widens the reflection pre-pass SSR mask from opaque+water (0x05) to
+    // opaque+glass+water (0x07).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        // Launch-build CWeather progression bugfixes (VICTORY_WEATHER_FIX, on by default).
+        unsafe { victory_loader::weather_fix::apply_asked(image.base(), size) };
+        unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
+        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance|nort).
+        unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+        // Zero-hit RT shader-binning & RT gather pruning when no BVH builder or
+        // hardware RT is running (`VICTORY_NORT_PRUNE`, default Tier 2; `=0` off).
+        let rt_active = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            || victory_gpu::hwrt::requested();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::nort_prune::apply_asked(image.base(), size, &hash, rt_active) };
+        // Opt-in persistent LOD, culling and RAGE 9 overrides
+        // (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS,
+        // VICTORY_LOW_SHADOWS, VICTORY_SHADOW_CASCADES, VICTORY_SHADOW_DIST,
+        // VICTORY_LOW_VOLUMETRIC, VICTORY_TREE_TESS,
+        // VICTORY_WORLD_DIST_SCALE; each off without it).
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
+    // The title's pad effects on a DualSense or DualShock 4
+    // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log
+    // (VICTORY_PAD_EFFECTS_LOG); off without them.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
+        // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
+        // SAFETY: as above.
+        unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
+        // The HID rumble writer hands its scalar `SetRumbleState` levels to the
+        // fused actuator waveform and keeps the controller's rumble mode bits
+        // clear while USB audio haptics streams (gamingwithhomie/larp#1909);
+        // without the stream the writer sends ordinary HID rumble reports.
+        victory_hle::modules::gameinput::set_rumble_sink(Some(
+            victory_loader::haptics::rumble_sink,
+        ));
+        victory_loader::haptics::set_streaming_reporter(Some(|on| {
+            victory_hle::modules::gameinput::set_usb_haptics_streaming(on)
+        }));
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     victory_loader::report_crashes();
-    // Halyard: keeps the page file growing ahead of the title on PCs with little RAM.
-    victory_hle::commit_reserve::start();
-    // (KLBF Lab, 27/11) Beside the run logs when our launcher names their folder (KLBF_LOG_DIR).
-    victory_loader::log_crashes_to(crashes_log(std::env::var_os("KLBF_LOG_DIR"), &temp));
+    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    // NVIDIA Streamline is shut down before the process ends its other threads
+    // (so Streamline's and its NGX plugins' own workers are still alive and none
+    // of their locks was left taken) and before its DLLs are detached: otherwise
+    // a run that used DLSS Frame Generation may null-deref at the process's very
+    // end (`victory_gpu::dlss::shutdown_for_exit`; `VICTORY_DLSS_TEARDOWN=0` off).
+    victory_loader::set_before_dll_teardown(victory_gpu::dlss::shutdown_for_exit);
+    victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Our own dumps beside it: on an unhandled exception, and when the
+    // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
+    victory_loader::write_dumps_to(temp.with_file_name("dumps"));
+    victory_loader::watch_for_hangs(victory_hle::frames_begun);
+    // What ends the process when nothing can be allocated (the commit limit
+    // reached), a stack overflow, or the console closed: to both logs.
+    victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -262,24 +838,26 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // (Fox port A) The title-code hooks of `VICTORY_READBACK_SET`,
-    // `VICTORY_READBACK_LOCKS`, `VICTORY_STREAM_METER`, `VICTORY_CHUNK_METER`,
-    // `VICTORY_CHUNK_COUNT` (all off unless asked for).
-    // SAFETY: the mapped title image, none of whose code has run yet.
-    #[cfg(windows)]
-    unsafe { victory_hle::readback::install(image.base()) };
-    // (Coder H, F23) `VICTORY_LOCK_METER`: after the read-back hooks (they own the unlock with VICTORY_READBACK_LOCKS=1).
-    // SAFETY: as above.
-    #[cfg(windows)]
-    unsafe { victory_hle::lockhook::install(image.base()) };
+    // Optional: tell the Discord app on this PC what is being played
+    // (`VICTORY_DISCORD_APP_ID`; never fails the run).
+    crate::discord::start();
+    // The title is mapped and bound: mods that hook it through the VIctory host
+    // ABI (`victory_on_title_mapped`) are told where it is now, before its code
+    // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
+    crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // Session playtime counts from the title's start (gamingwithhomie/larp#3649);
+    // the exit paths and its saver thread checkpoint the total.
+    victory_gpu::overlay::playtime::start();
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
+    victory_gpu::overlay::playtime::checkpoint();
+    victory_hle::known_pipelines::flush();
     #[cfg(windows)]
-    victory_hle::heap_hooks::write_trace();
+    victory_recomp::log_summary();
+    println!("title exited with {code}");
     Ok(())
 }
 
@@ -291,6 +869,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -330,7 +909,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("KLBF Lab: title+{rva:#x} = {value:#x}");
+                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }
@@ -339,9 +918,49 @@ fn watch(base: usize, size: usize) {
     });
 }
 
+/// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
+/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
+/// and each timer's two times, step in seconds and in milliseconds. Whether
+/// game time keeps to the wall clock at any frame rate is read from these.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn timers(base: usize, size: usize) {
+    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
+    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+        return;
+    }
+    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let u32_at = |rva: usize| {
+            // SAFETY: inside the mapped image (checked above), title data.
+            unsafe { ((base + rva) as *const u32).read_volatile() }
+        };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timers: Vec<String> = TIMERS
+                .iter()
+                .map(|&t| {
+                    let step = f32::from_bits(u32_at(t + 0xc));
+                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                })
+                .collect();
+            eprintln!(
+                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                start.elapsed().as_millis(),
+                u32_at(FRAME_US),
+                u32_at(LIMITER_ON) & 0xff,
+                victory_hle::frames_begun(),
+                timers.join(" | ")
+            );
+        }
+    });
+}
+
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (the title: 30 s) runs on
+/// loop has not ticked for a while (e.g. 30 s watchdog) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -441,6 +1060,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = victory_hle::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
@@ -557,6 +1177,37 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn series_s_takes_no_output_above_its_own() {
+        assert!(super::series_s_output_refused(None).is_none());
+        for fits in [(1920, 1080), (1664, 936), (1280, 720)] {
+            assert!(super::series_s_output_refused(Some(fits)).is_none());
+        }
+        for larger in [(2560, 1440), (2560, 1080), (3840, 2160)] {
+            let why = super::series_s_output_refused(Some(larger)).unwrap();
+            assert!(why.contains("Series S") && why.contains("1920x1080"), "{why}");
+        }
+    }
+
+    #[test]
+    fn series_s_asks_for_one_output_size_however_it_is_started() {
+        use super::series_s_output;
+        // None asked for: the console's own with the PC upscaler (play.ps1),
+        // as the launcher names it; the title's own choice without.
+        assert_eq!(series_s_output(None, false, true), Ok(Some((1920, 1080))));
+        assert_eq!(series_s_output(None, false, false), Ok(None));
+        // One that fits stays as asked for.
+        for fits in [(1920, 1080), (1664, 936), (1280, 720)] {
+            assert_eq!(series_s_output(Some(fits), false, true), Ok(None));
+            assert_eq!(series_s_output(Some(fits), true, false), Ok(None));
+        }
+        // A larger monitor's own size becomes the console's; a larger size
+        // by name is refused.
+        assert_eq!(series_s_output(Some((3840, 2160)), true, true), Ok(Some((1920, 1080))));
+        assert_eq!(series_s_output(Some((2560, 1440)), true, false), Ok(Some((1920, 1080))));
+        assert!(series_s_output(Some((2560, 1440)), false, true).is_err());
+    }
+
+    #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
         let lock = Arc::new(super::LoaderLock::default());
         assert_eq!(lock.hold(|| lock.hold(|| 7)), 7);
@@ -583,36 +1234,6 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
-    }
-}
-
-/// (KLBF Lab, 27/11) Where the crash log goes: the run logs' folder our launcher names (`KLBF_LOG_DIR`,
-/// "Report a bug" points there), else beside the title's temporary files as before.
-#[cfg(any(windows, test))]
-fn crashes_log(log_dir: Option<std::ffi::OsString>, temp: &Path) -> std::path::PathBuf {
-    match log_dir.filter(|d| !d.is_empty()) {
-        Some(d) => {
-            let d = std::path::PathBuf::from(d);
-            let _ = std::fs::create_dir_all(&d);
-            d.join("crashes.log")
-        }
-        None => temp.with_file_name("crashes.log"),
-    }
-}
-
-#[cfg(test)]
-mod crashes_log_tests {
-    use std::path::Path;
-
-    #[test]
-    fn crashes_log_beside_the_run_logs() {
-        let dir = std::env::temp_dir().join(format!("klbf-logs-{}", std::process::id()));
-        let temp = Path::new("data/0000/temp");
-        assert_eq!(super::crashes_log(Some(dir.clone().into_os_string()), temp), dir.join("crashes.log"));
-        assert!(dir.is_dir(), "the folder is made");
-        let _ = std::fs::remove_dir(&dir);
-        assert_eq!(super::crashes_log(None, temp), temp.with_file_name("crashes.log"));
-        assert_eq!(super::crashes_log(Some("".into()), temp), temp.with_file_name("crashes.log"));
     }
 }
 
